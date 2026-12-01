@@ -223,6 +223,11 @@ object Iptv {
         return s
     }
 
+    fun isYouTube(url: String) = Regex("(?i)(youtube\\.com|youtu\\.be)/").containsMatchIn(url)
+
+    fun markBroken(ctx: Context, id: String) { Prefs.of(ctx).let { if (id !in it.brokenChannels) it.brokenChannels = it.brokenChannels + id } }
+    fun markWorking(ctx: Context, id: String) { Prefs.of(ctx).let { if (id in it.brokenChannels) it.brokenChannels = it.brokenChannels - id } }
+
     fun addOwn(ctx: Context, url: String, guide: String, name: String = "My playlist"): Source {
         val s = Source("own-" + Integer.toHexString(url.hashCode()), "own", name, url.trim(), guide.trim())
         val p = Prefs.of(ctx)

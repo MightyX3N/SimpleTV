@@ -53,10 +53,25 @@ object InventoryCollector {
             model = Build.MODEL,
             sdk = Build.VERSION.SDK_INT,
             ownPackage = ctx.packageName,
-            country = FreeTv.slugForCountryName(Locale.getDefault().getDisplayCountry(Locale.ENGLISH)),
+            country = countrySlug(),
             packages = packages,
             activities = activities,
+            // SimpleTV's own record, plus apps marked "turned off by user" (pm disable-user), so apps turned off by an
+            // earlier setup that never finished saving still show up and can be turned back on
+            turnedOff = (io.github.mightyx3n.simpletv.data.Prefs.of(ctx).disabledPackages + packages.filter { !it.enabled }.map { it.name }.filter { n ->
+                runCatching { pm.getApplicationEnabledSetting(n) == PackageManager.COMPONENT_ENABLED_STATE_DISABLED_USER }.getOrDefault(false)
+            }).distinct(),
         )
+    }
+
+    /**
+     * The TV's country as a Free-TV slug. The time zone says where the TV is (Europe/Copenhagen → Denmark) better
+     * than the language, which is often US English; the language is the fallback.
+     */
+    fun countrySlug(): String {
+        val region = runCatching { android.icu.util.TimeZone.getRegion(java.util.TimeZone.getDefault().id) }.getOrNull()
+        val byZone = region?.takeIf { it.length == 2 && it != "001" }?.let { FreeTv.slugForCountryName(Locale("", it).getDisplayCountry(Locale.ENGLISH)) }
+        return byZone?.takeIf { it.isNotBlank() } ?: FreeTv.slugForCountryName(Locale.getDefault().getDisplayCountry(Locale.ENGLISH))
     }
 
     fun deviceName(): String {

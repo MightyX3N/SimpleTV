@@ -32,7 +32,10 @@ compose.desktop {
         // The bundled runtime must be Java 25+: the ADB library (Kadb) ships Java 25 class files.
         javaHome = System.getenv("SIMPLETV_DESKTOP_JDK") ?: System.getProperty("java.home")
         jvmArgs += listOf("-Dfile.encoding=UTF-8")
+        // Shown by Java itself the moment the installer is opened, before any app code loads (closes when the window opens)
+        jvmArgs += listOf("-splash:\$APPDIR/resources/splash.png")
         nativeDistributions {
+            appResourcesRootDir.set(project.layout.projectDirectory.dir("appres"))
             targetFormats(TargetFormat.Msi)
             packageName = "SimpleTV Installer"
             packageVersion = appVersion

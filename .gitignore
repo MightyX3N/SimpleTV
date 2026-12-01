@@ -8,3 +8,6 @@ local.properties
 .DS_Store
 captures/
 .kotlin/
+
+# Local test-only overrides (proxy certificate for emulator tests)
+app/src/debug/

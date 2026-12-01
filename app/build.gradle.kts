@@ -31,6 +31,8 @@ android {
         }
     }
 
+    // Local emulator tests only: SIMPLETV_TEST_CA=1 lets a release build trust the test machine's proxy (src/debug, not in git)
+    if (System.getenv("SIMPLETV_TEST_CA") == "1") sourceSets.getByName("release").res.directories.add("src/debug/res")
     buildTypes {
         release {
             isMinifyEnabled = true
@@ -62,6 +64,7 @@ dependencies {
     implementation("androidx.recyclerview:recyclerview:1.4.0")
     implementation("androidx.media3:media3-exoplayer:1.11.1")
     implementation("androidx.media3:media3-exoplayer-hls:1.11.1")
+    implementation("androidx.media3:media3-exoplayer-dash:1.11.1") // some free channels are DASH (.mpd)
     implementation("androidx.media3:media3-ui:1.11.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
     implementation("com.flyfishxu:kadb:2.1.5")

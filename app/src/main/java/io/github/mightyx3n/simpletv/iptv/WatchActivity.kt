@@ -84,6 +84,7 @@ class WatchActivity : Activity() {
         buildInfo(root)
         buildList(root)
         setContentView(root)
+        io.github.mightyx3n.simpletv.ui.FocusRoom.install(this)
 
         thread {
             val all = Iptv.channels(this)
@@ -172,27 +173,80 @@ class WatchActivity : Activity() {
         val ch = channels[index]
         prefs.lastChannel = ch.id
         message.visibility = View.GONE
-        player?.release()
-        player = ExoPlayer.Builder(this).setMediaSourceFactory(DefaultMediaSourceFactory(dataSource(ch))).build().also { p ->
-            playerView.player = p
-            p.setMediaItem(MediaItem.fromUri(ch.url))
-            p.addListener(object : Player.Listener {
-                override fun onPlayerError(error: PlaybackException) {
-                    if (player !== p) return // a released channel's late error
-                    if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
-                        p.seekToDefaultPosition(); p.prepare(); return
-                    }
-                    message.text = "${ch.name} isn't available right now.\nSome channels only play inside their own country."
-                    message.visibility = View.VISIBLE
-                    showInfo()
+        startChannel(ch, asHls = false, retried = false)
+        showInfo()
+    }
+
+    /** Which channel start the player's events belong to; events from an earlier start are ignored. */
+    private var generation = 0
+    private var current: Triple<ChannelRow, Boolean, Boolean>? = null // channel, as HLS, retried
+
+    /**
+     * One player for the whole time the screen is open: changing channel only swaps what it plays. (A new player per
+     * channel had to take the picture over from the last one, which timed out while that one was stuck on a slow stream.)
+     */
+    private fun ensurePlayer(): ExoPlayer? {
+        player?.let { return it }
+        val p = runCatching { ExoPlayer.Builder(this).build() }.getOrNull() ?: return null
+        player = p
+        playerView.player = p
+        p.addListener(object : Player.Listener {
+            override fun onPlayerError(error: PlaybackException) {
+                val (ch, asHls, retried) = current ?: return
+                val gen = generation
+                when {
+                    error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW -> { p.seekToDefaultPosition(); p.prepare() }
+                    // The player itself was slow (not the channel): start it again once
+                    error.errorCode == PlaybackException.ERROR_CODE_TIMEOUT && !retried -> startChannel(ch, asHls, retried = true)
+                    // A link without a file ending that isn't a plain video file: most IPTV links are HLS
+                    !asHls && error.errorCode in listOf(PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED, PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED) ->
+                        startChannel(ch, asHls = true, retried = retried)
+                    // A short network drop: try once more before giving up
+                    !retried && error.errorCode in listOf(PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED, PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT) ->
+                        playerView.postDelayed({ if (generation == gen) startChannel(ch, asHls, retried = true) }, 3000)
+                    else -> showError(ch, error)
                 }
-                override fun onPlaybackStateChanged(state: Int) {
-                    if (player === p && state == Player.STATE_READY) message.visibility = View.GONE
-                }
-            })
+            }
+            override fun onPlaybackStateChanged(state: Int) {
+                val ch = current?.first ?: return
+                if (state == Player.STATE_READY) { message.visibility = View.GONE; Iptv.markWorking(this@WatchActivity, ch.id) }
+            }
+        })
+        return p
+    }
+
+    /** Starts [ch]. Never throws: anything that goes wrong shows a message and the player stays open. */
+    private fun startChannel(ch: ChannelRow, asHls: Boolean, retried: Boolean) {
+        generation++
+        current = Triple(ch, asHls, retried)
+        val p = ensurePlayer() ?: return showError(ch, null)
+        runCatching {
+            val item = MediaItem.Builder().setUri(ch.url).apply { if (asHls) setMimeType(androidx.media3.common.MimeTypes.APPLICATION_M3U8) }.build()
+            // Each channel can need its own user agent / referrer, so its source is built with its own connection settings
+            p.setMediaSource(DefaultMediaSourceFactory(dataSource(ch)).createMediaSource(item))
             p.prepare()
             p.playWhenReady = true
+        }.onFailure { showError(ch, null) }
+    }
+
+    /** Says why a channel doesn't play, in words. The player stays open so Up/Down still change channel. */
+    private fun showError(ch: ChannelRow, error: PlaybackException?) {
+        val http = ((error?.cause as? androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException)?.responseCode)
+        val why = when {
+            Iptv.isYouTube(ch.url) -> "This channel is a YouTube stream, which only plays in the YouTube app."
+            http == 403 || http == 451 -> "Blocked here: this channel only plays inside its own country."
+            http == 404 || http == 410 -> "This channel's link no longer works."
+            error == null || error.errorCode in listOf(PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED, PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED) ->
+                "This channel uses a format SimpleTV can't play."
+            error.errorCode in listOf(PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED, PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT) ->
+                "Couldn't reach this channel. It may be offline right now."
+            else -> "This channel isn't available right now."
         }
+        if (current?.first?.id != ch.id) return // a channel that is no longer showing
+        Iptv.markBroken(this, ch.id)
+        io.github.mightyx3n.simpletv.data.ProblemLog.add("Channel didn't play: ${ch.name} · ${error?.errorCodeName ?: "start failed"}${http?.let { " · HTTP $it" } ?: ""} · ${ch.url.take(120)}")
+        message.text = "${ch.name}\n$why\nUp / Down · other channels"
+        message.visibility = View.VISIBLE
         showInfo()
     }
 
@@ -278,7 +332,8 @@ class WatchActivity : Activity() {
             v.findViewById<TextView>(android.R.id.text2).text = ch.name
             val sum = v.findViewById<TextView>(android.R.id.summary); sum.text = ""
             val bar = v.findViewById<ProgressBar>(android.R.id.progress); bar.progress = 0
-            thread {
+            if (ch.id in prefs.brokenChannels) sum.text = "Didn't play last time"
+            else thread {
                 val now = Iptv.nowNext(this@WatchActivity, ch.tvgId).first
                 runOnUiThread {
                     if (holder.bindingAdapterPosition != position) return@runOnUiThread

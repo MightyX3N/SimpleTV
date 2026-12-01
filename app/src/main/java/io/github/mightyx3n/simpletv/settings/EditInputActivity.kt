@@ -109,6 +109,7 @@ class EditInputActivity : Activity() {
         col.addView(buttons, lp().apply { topMargin = dp(8) })
 
         setContentView(ScrollView(this).apply { addView(col); isFillViewport = true })
+        io.github.mightyx3n.simpletv.ui.FocusRoom.install(this)
         chips.getChildAt(0)?.requestFocus()
         col.gravity = Gravity.START
     }

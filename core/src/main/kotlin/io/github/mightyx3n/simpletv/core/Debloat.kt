@@ -29,6 +29,8 @@ data class Inventory(
     val packages: List<PackageEntry> = emptyList(),
     /** Exported activities of system apps that are not normal launcher entries. */
     val activities: List<ActivityEntry> = emptyList(),
+    /** Apps an earlier SimpleTV setup turned off: listed again (ticked) so a redo can turn them back on. */
+    val turnedOff: List<String> = emptyList(),
 )
 
 data class Category(
@@ -133,10 +135,11 @@ object Debloat {
             setupWords.containsMatchIn(p.name) ||
             p.tvInput || p.keyboard || p.name in keptScreens
 
-    /** Packages each category would turn off on this TV (only packages that exist and are enabled). */
+    /** Packages in a category on this TV: those that are on, plus those an earlier SimpleTV setup turned off. */
     fun packagesFor(categoryId: String, inv: Inventory, screens: List<MakerScreen>): List<PackageEntry> {
         val keptScreenPkgs = screens.map { it.pkg }.toSet()
-        val present = inv.packages.filter { it.enabled && !isProtected(it, inv, keptScreenPkgs) }
+        val off = inv.turnedOff.toSet()
+        val present = inv.packages.filter { (it.enabled || it.name in off) && !isProtected(it, inv, keptScreenPkgs) }
         val byName = present.associateBy { it.name }
         val knownAll = known.values.flatten().toSet()
         return when (categoryId) {
@@ -184,7 +187,8 @@ object Debloat {
         .removeSuffix("Activity").replace(Regex("([a-z])([A-Z])"), "$1 $2").replace('_', ' ').trim()
         .lowercase().replaceFirstChar(Char::uppercaseChar)
 
-    data class Plan(val disable: List<PackageEntry>, val commands: List<String>)
+    /** [disable]: apps to turn off. [enable]: apps an earlier setup turned off that are no longer chosen. */
+    data class Plan(val disable: List<PackageEntry>, val commands: List<String>, val enable: List<String> = emptyList())
 
     /** Everything setup will do over ADB, as shell commands. Same plan on the TV and in the desktop installer. */
     fun plan(inv: Inventory, cfg: SetupConfig, screens: List<MakerScreen>, homeComponent: String): Plan {
@@ -192,21 +196,33 @@ object Debloat {
         val pkgs = LinkedHashMap<String, PackageEntry>()
         cats.forEach { c -> packagesFor(c, inv, screens).forEach { pkgs[it.name] = it } }
         val kept = screens.map { it.pkg }.toSet()
-        inv.packages.filter { it.name in cfg.extraPackages && it.enabled && !isProtected(it, inv, kept) }.forEach { pkgs[it.name] = it }
+        inv.packages.filter { it.name in cfg.extraPackages && (it.enabled || it.name in inv.turnedOff) && !isProtected(it, inv, kept) }.forEach { pkgs[it.name] = it }
+        val enabledNow = inv.packages.filter { it.enabled }.map { it.name }.toSet()
+        val reEnable = inv.turnedOff.filter { it !in pkgs }
         val own = inv.ownPackage
         val cmds = ArrayList<String>()
         cmds += "cmd package set-home-activity $homeComponent"
-        pkgs.keys.forEach { cmds += "pm disable-user --user 0 $it" }
+        reEnable.forEach { cmds += "pm enable $it" }
+        // Only apps that are on right now need turning off; the rest are already off from an earlier setup
+        pkgs.keys.filter { it in enabledNow }.forEach { cmds += "pm disable-user --user 0 $it" }
         cmds += "appops set $own GET_USAGE_STATS allow"
         cmds += "appops set $own REQUEST_INSTALL_PACKAGES allow"
-        cmds += "appops set $own MANAGE_EXTERNAL_STORAGE allow" // "From USB" playlists (Android 11+)
+        // Not MANAGE_EXTERNAL_STORAGE here: changing it stops SimpleTV (it's granted when "From USB" is used)
         cmds += "pm grant $own android.permission.WRITE_SECURE_SETTINGS"
         if ("ambient" in cats) {
             cmds += "settings put secure screensaver_components $own/.BlackScreenDream"
             cmds += "settings put secure screensaver_default_component $own/.BlackScreenDream"
+        } else {
+            // Ambient kept on: put the TV's own screensaver back if SimpleTV's black one was set earlier
+            cmds += "if [ \"$(settings get secure screensaver_components)\" = \"$own/.BlackScreenDream\" ]; then " +
+                "settings delete secure screensaver_components; settings delete secure screensaver_default_component; fi"
         }
-        return Plan(pkgs.values.toList(), cmds)
+        return Plan(pkgs.values.toList(), cmds, reEnable)
     }
+
+    /** What is off after running [plan]: earlier ones still chosen plus newly turned off (successful commands only). */
+    fun offAfter(inv: Inventory, plan: Plan, newlyOff: Collection<String>): List<String> =
+        (inv.turnedOff.filter { it in plan.disable.map { p -> p.name } } + newlyOff).distinct()
 
     fun undoCommands(disabled: Collection<String>): List<String> = disabled.map { "pm enable $it" }
 }

@@ -18,6 +18,7 @@ import io.github.mightyx3n.simpletv.iptv.Iptv
 class App : Application() {
     override fun onCreate() {
         super.onCreate()
+        io.github.mightyx3n.simpletv.data.ProblemLog.init(this)
         runCatching { SelfAdb.init(this) }
         Iptv.scheduleDaily(this)
         registerReceiver(object : BroadcastReceiver() {

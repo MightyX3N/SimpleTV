@@ -390,7 +390,9 @@ private fun catRow(c: io.github.mightyx3n.simpletv.core.Category, inv: io.github
     if (n == 0) return
     val title = when (c.id) { "maker" -> "$maker apps & promotions"; "streaming" -> "Streaming apps ($n found)"; else -> c.title }
     // Mockup: "Netflix, YouTube… kept apps show on the Apps page"
-    val sub = if (c.id == "streaming") pkgs.take(2).joinToString(", ") { it.label } + (if (n > 2) "…" else "") + " · kept apps show on the Apps page" else c.subtitle
+    val off = pkgs.count { it.name in inv.turnedOff }
+    val sub = (if (c.id == "streaming") pkgs.take(2).joinToString(", ") { it.label } + (if (n > 2) "…" else "") + " · kept apps show on the Apps page" else c.subtitle) +
+        if (off > 0) " · $off off now" else ""
     CheckRow(title, sub, c.id in cats) { on ->
         val set = cats.toMutableSet().apply { if (on) add(c.id) else remove(c.id) }
         S.cfg = S.cfg.copy(preset = Preset.CUSTOM, turnOff = set)
@@ -408,20 +410,24 @@ private suspend fun installAll() {
                 val cfg = S.cfgFor(tv)
                 say("✓ SimpleTV ${tv.app?.version ?: ""} installed · settings kept", 0.15f)
                 val plan = Debloat.plan(inv, cfg.copy(preset = Preset.CUSTOM, turnOff = cfg.categoriesToTurnOff()), tv.screens, HOME)
-                val disabled = ArrayList<String>()
+                val newlyOff = ArrayList<String>(); val backOn = ArrayList<String>()
                 plan.commands.forEachIndexed { i, cmd ->
                     val (code, out) = tv.shCode(cmd)
-                    if (cmd.startsWith("pm disable-user") && code == 0 && !out.contains("Exception")) disabled += cmd.substringAfterLast(' ')
+                    val ok = code == 0 && !out.contains("Exception")
+                    if (ok && cmd.startsWith("pm disable-user")) newlyOff += cmd.substringAfterLast(' ')
+                    if (ok && cmd.startsWith("pm enable ")) backOn += cmd.substringAfterLast(' ')
                     tv.progress = 0.15f + 0.6f * (i + 1) / plan.commands.size
                 }
-                val before = tv.app?.disabled?.size ?: 0
-                say(if (disabled.isEmpty() && before > 0) "✓ Nothing new to turn off · $before already off" else "✓ ${disabled.size} apps turned off", 0.75f)
+                val disabled = (Debloat.offAfter(inv, plan, newlyOff) + inv.turnedOff.filter { it in plan.enable && it !in backOn }).distinct()
+                say(if (newlyOff.isEmpty() && backOn.isEmpty()) "✓ No changes · ${disabled.size} apps off"
+                    else "✓ ${disabled.size} apps off" + (if (newlyOff.isNotEmpty()) " · ${newlyOff.size} turned off now" else "") +
+                        (if (backOn.isNotEmpty()) " · ${backOn.size} turned back on" else ""), 0.75f)
                 say(if (tv.screens.isEmpty()) "✓ No maker settings screens to add on this TV" else "✓ ${tv.shown.size} maker settings screens added", 0.8f)
                 when {
                     cfg.channels.ownPlaylistUrl.isNotBlank() -> say("✓ Your playlist added", 0.85f)
                     cfg.channels.freeCountry.isNotBlank() -> say("✓ Free channels for ${FreeTv.displayName(cfg.channels.freeCountry)} added", 0.85f)
                 }
-                tv.sh("am start -n $PKG/.setup.ApplyActivity --es config ${cfg.encode()} --es disabled ${(tv.app?.disabled.orEmpty() + disabled).distinct().joinToString(",").ifEmpty { "none" }}")
+                tv.sh("am start -n $PKG/.setup.ApplyActivity --es config ${cfg.encode()} --es disabled ${disabled.joinToString(",").ifEmpty { "none" }}")
                 say("✓ SimpleTV is the home app", 1f)
                 tv.refreshApp()
                 tv.done = true

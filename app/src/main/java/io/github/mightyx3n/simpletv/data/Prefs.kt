@@ -34,7 +34,7 @@ class Prefs(ctx: Context) {
     private fun <T> read(key: String, ser: KSerializer<T>, def: T): T =
         sp.getString(key, null)?.let { runCatching { json.decodeFromString(ser, it) }.getOrNull() } ?: def
 
-    private fun <T> write(key: String, ser: KSerializer<T>, v: T) = sp.edit().putString(key, json.encodeToString(ser, v)).apply()
+    private fun <T> write(key: String, ser: KSerializer<T>, v: T) = sp.edit().putString(key, json.encodeToString(ser, v)).commit().let { }
 
     private val strMap = MapSerializer(String.serializer(), String.serializer())
     private val strSet = SetSerializer(String.serializer())
@@ -48,7 +48,7 @@ class Prefs(ctx: Context) {
     var hiddenInputs: Set<String>
         get() = read("hiddenInputs", strSet, emptySet()); set(v) = write("hiddenInputs", strSet, v)
     var lastInput: String
-        get() = sp.getString("lastInput", "") ?: ""; set(v) = sp.edit().putString("lastInput", v).apply()
+        get() = sp.getString("lastInput", "") ?: ""; set(v) = sp.edit().putString("lastInput", v).commit().let { }
 
     // Apps
     var placements: Map<String, String>
@@ -58,13 +58,13 @@ class Prefs(ctx: Context) {
     var appOrder: List<String>
         get() = read("appOrder", strList, emptyList()); set(v) = write("appOrder", strList, v)
     var showAppsTab: Boolean
-        get() = sp.getBoolean("showAppsTab", true); set(v) = sp.edit().putBoolean("showAppsTab", v).apply()
+        get() = sp.getBoolean("showAppsTab", true); set(v) = sp.edit().putBoolean("showAppsTab", v).commit().let { }
 
     // Start-up: "home" (default) or "last"; when a device turns the TV on: "input" (default) or "home".
     var startup: String
-        get() = sp.getString("startup", "home") ?: "home"; set(v) = sp.edit().putString("startup", v).apply()
+        get() = sp.getString("startup", "home") ?: "home"; set(v) = sp.edit().putString("startup", v).commit().let { }
     var cecMode: String
-        get() = sp.getString("cecMode", "input") ?: "input"; set(v) = sp.edit().putString("cecMode", v).apply()
+        get() = sp.getString("cecMode", "input") ?: "input"; set(v) = sp.edit().putString("cecMode", v).commit().let { }
 
     // Maker settings screens: all found by setup, and the ones shown in SimpleTV.
     private val screenList = ListSerializer(MakerScreen.serializer())
@@ -76,23 +76,29 @@ class Prefs(ctx: Context) {
     fun projectorScreens() = visibleScreens().filter { it.kind == "projector" }
 
     // Setup
+    /** Setup has been opened at least once: after that the home screen no longer opens it by itself. */
+    var setupOpened: Boolean
+        get() = sp.getBoolean("setupOpened", false); set(v) = sp.edit().putBoolean("setupOpened", v).commit().let { }
     var setupDone: Boolean
-        get() = sp.getBoolean("setupDone", false); set(v) = sp.edit().putBoolean("setupDone", v).apply()
+        get() = sp.getBoolean("setupDone", false); set(v) = sp.edit().putBoolean("setupDone", v).commit().let { }
     var disabledPackages: List<String>
         get() = read("disabledPackages", strList, emptyList()); set(v) = write("disabledPackages", strList, v)
     var setupConfig: String
-        get() = sp.getString("setupConfig", "") ?: ""; set(v) = sp.edit().putString("setupConfig", v).apply()
+        get() = sp.getString("setupConfig", "") ?: ""; set(v) = sp.edit().putString("setupConfig", v).commit().let { }
 
     // TV channels
     private val sourceList = ListSerializer(Source.serializer())
     var sources: List<Source>
         get() = read("sources", sourceList, emptyList()); set(v) = write("sources", sourceList, v)
     var guideHour: Int
-        get() = sp.getInt("guideHour", 5); set(v) = sp.edit().putInt("guideHour", v).apply()
+        get() = sp.getInt("guideHour", 5); set(v) = sp.edit().putInt("guideHour", v).commit().let { }
     var guideUpdatedAt: Long
-        get() = sp.getLong("guideUpdatedAt", 0); set(v) = sp.edit().putLong("guideUpdatedAt", v).apply()
+        get() = sp.getLong("guideUpdatedAt", 0); set(v) = sp.edit().putLong("guideUpdatedAt", v).commit().let { }
     var lastChannel: String
-        get() = sp.getString("lastChannel", "") ?: ""; set(v) = sp.edit().putString("lastChannel", v).apply()
+        get() = sp.getString("lastChannel", "") ?: ""; set(v) = sp.edit().putString("lastChannel", v).commit().let { }
+    /** Channels that didn't play last time they were tried (cleared when they play again). */
+    var brokenChannels: Set<String>
+        get() = read("brokenChannels", strSet, emptySet()); set(v) = write("brokenChannels", strSet, v)
     var favourites: Set<String>
         get() = read("favourites", strSet, emptySet()); set(v) = write("favourites", strSet, v)
     var hiddenChannels: Set<String>
@@ -100,19 +106,19 @@ class Prefs(ctx: Context) {
 
     // Updates
     var updateChannel: String
-        get() = sp.getString("updateChannel", "stable") ?: "stable"; set(v) = sp.edit().putString("updateChannel", v).apply()
+        get() = sp.getString("updateChannel", "stable") ?: "stable"; set(v) = sp.edit().putString("updateChannel", v).commit().let { }
     var autoCheck: Boolean
-        get() = sp.getBoolean("autoCheck", true); set(v) = sp.edit().putBoolean("autoCheck", v).apply()
+        get() = sp.getBoolean("autoCheck", true); set(v) = sp.edit().putBoolean("autoCheck", v).commit().let { }
     var lastUpdateCheck: Long
-        get() = sp.getLong("lastUpdateCheck", 0); set(v) = sp.edit().putLong("lastUpdateCheck", v).apply()
+        get() = sp.getLong("lastUpdateCheck", 0); set(v) = sp.edit().putLong("lastUpdateCheck", v).commit().let { }
 
     // Start-up time: measured from power-on to the home screen, per boot.
     var bootMsBeforeSetup: Long
-        get() = sp.getLong("bootBefore", 0); set(v) = sp.edit().putLong("bootBefore", v).apply()
+        get() = sp.getLong("bootBefore", 0); set(v) = sp.edit().putLong("bootBefore", v).commit().let { }
     var bootMsLatest: Long
-        get() = sp.getLong("bootLatest", 0); set(v) = sp.edit().putLong("bootLatest", v).apply()
+        get() = sp.getLong("bootLatest", 0); set(v) = sp.edit().putLong("bootLatest", v).commit().let { }
     var bootMeasuredFor: Long
-        get() = sp.getLong("bootMeasuredFor", 0); set(v) = sp.edit().putLong("bootMeasuredFor", v).apply()
+        get() = sp.getLong("bootMeasuredFor", 0); set(v) = sp.edit().putLong("bootMeasuredFor", v).commit().let { }
 
     companion object {
         @Volatile private var instance: Prefs? = null

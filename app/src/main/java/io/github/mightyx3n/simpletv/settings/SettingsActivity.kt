@@ -77,8 +77,10 @@ class SettingsActivity : Activity() {
         panelScroll = ScrollView(this).apply { isVerticalScrollBarEnabled = true; isFillViewport = true; addView(panel); clipToPadding = false }
         root.addView(panelScroll, lp(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
         setContentView(root)
+        io.github.mightyx3n.simpletv.ui.FocusRoom.install(this)
         buildMenu()
         (menuButtons[intent.getStringExtra("section") ?: "inputs"] ?: menuButtons.values.first()).requestFocus()
+        if (intent.getBooleanExtra("confirmUndo", false)) confirmUndo()
     }
 
     override fun onResume() {
@@ -305,6 +307,12 @@ class SettingsActivity : Activity() {
         }
         panel.addView(label("CHANNELS").apply { setPadding(0, dp(16), 0, dp(2)) })
         row("Order, favourites & hidden channels", value = "›") { channelOrder() }
+        val broken = prefs.brokenChannels - prefs.hiddenChannels
+        if (broken.isNotEmpty()) row("Hide channels that didn't play", "${broken.size} channels didn't play last time they were tried", "Hide ›") {
+            prefs.hiddenChannels = prefs.hiddenChannels + broken
+            Toast.makeText(this, "${broken.size} channels hidden. Show them again under Order, favourites & hidden channels.", Toast.LENGTH_LONG).show()
+            refresh()
+        }
     }
 
     private fun refreshNow() {
@@ -331,7 +339,7 @@ class SettingsActivity : Activity() {
                 if (list.isEmpty()) { Toast.makeText(this, "Couldn't load the country list. Check the internet connection.", Toast.LENGTH_LONG).show(); return@runOnUiThread }
                 AlertDialog.Builder(this).setTitle("Free channels for").setItems(list.map { it.name }.toTypedArray()) { _, w ->
                     Iptv.addFree(this, list[w].slug); refreshNow(); refresh()
-                }.show()
+                }.show().listView.setSelection(list.indexOfFirst { it.slug == io.github.mightyx3n.simpletv.setup.InventoryCollector.countrySlug() }.coerceAtLeast(0))
             }
         }
     }
@@ -368,7 +376,8 @@ class SettingsActivity : Activity() {
         val list = Iptv.channels(this, includeHidden = true)
         if (list.isEmpty()) { Toast.makeText(this, "No channels yet", Toast.LENGTH_SHORT).show(); return }
         val fav = prefs.favourites; val hid = prefs.hiddenChannels
-        val names = list.map { c -> listOfNotNull(c.name, if (c.id in fav) "★" else null, if (c.id in hid) "(hidden)" else null).joinToString(" ") }
+        val broken = prefs.brokenChannels
+        val names = list.map { c -> listOfNotNull(c.name, if (c.id in fav) "★" else null, if (c.id in hid) "(hidden)" else null, if (c.id in broken) "· didn't play" else null).joinToString(" ") }
         AlertDialog.Builder(this).setTitle("Channels").setItems(names.toTypedArray()) { _, w ->
             val c = list[w]
             AlertDialog.Builder(this).setTitle(c.name).setItems(arrayOf(if (c.id in prefs.favourites) "Remove from favourites" else "Add to favourites", if (c.id in prefs.hiddenChannels) "Show" else "Hide", "Move earlier", "Move later")) { _, o ->
@@ -484,8 +493,26 @@ class SettingsActivity : Activity() {
             row("Redo setup", "Choose again what is turned off, channels and settings screens", "›") { startActivity(Intent(this, SetupActivity::class.java)) }
             row("Undo setup", "Turns ${prefs.disabledPackages.size} apps back on and gives the home screen back to Google TV", "›") { confirmUndo() }
         } else {
-            row("Set up again", "Setup is undone: the TV's own apps and home screen are back. You can uninstall SimpleTV now.", "›") { startActivity(Intent(this, SetupActivity::class.java)) }
+            row("Set up", "Setup isn't finished, or was undone. It chooses what's turned off, TV channels and settings screens.", "›") { startActivity(Intent(this, SetupActivity::class.java)) }
         }
+        // What went wrong on this TV (crashes, setup steps, channels that didn't play), to pass on when reporting a problem
+        val log = io.github.mightyx3n.simpletv.data.ProblemLog.read()
+        row("Problem log", if (log.isBlank()) "Nothing has gone wrong" else "${log.lines().count { it.isNotBlank() }} entries · last: ${log.trim().lines().last().take(60)}", "›") { showProblemLog() }
+    }
+
+    private fun showProblemLog() {
+        val log = io.github.mightyx3n.simpletv.data.ProblemLog.read().trim().ifEmpty { "Nothing has gone wrong." }
+        val tv = TextView(this).apply {
+            text = log.lines().takeLast(200).joinToString("\n"); textSize = 11f; setTextColor(getColor(R.color.text))
+            typeface = android.graphics.Typeface.MONOSPACE; setPadding(dp(20), dp(8), dp(20), dp(8))
+            isFocusable = true // so the remote can scroll it
+        }
+        val scroll = ScrollView(this).apply { addView(tv) }
+        AlertDialog.Builder(this).setTitle("Problem log").setView(scroll)
+            .setPositiveButton("Close", null)
+            .setNegativeButton("Clear") { _, _ -> io.github.mightyx3n.simpletv.data.ProblemLog.clear(); refresh() }
+            .show()
+        scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
     }
 
     private fun formatBoot(): String {
@@ -495,15 +522,18 @@ class SettingsActivity : Activity() {
 
     private fun confirmUndo() {
         AlertDialog.Builder(this).setTitle("Undo setup?")
-            .setMessage("This turns all ${prefs.disabledPackages.size} apps SimpleTV turned off back on. Do this before uninstalling SimpleTV, so the TV has its normal home screen again.")
+            .setMessage("This turns every app SimpleTV turned off back on and puts the TV's own screensaver back. Do this before uninstalling SimpleTV, so the TV has its normal home screen again.")
             .setPositiveButton("Undo setup") { _, _ -> undo() }.setNegativeButton("Cancel", null).show()
     }
 
     private fun undo() {
-        val pkgs = prefs.disabledPackages
         Toast.makeText(this, "Connecting… press Allow on the TV if asked", Toast.LENGTH_LONG).show()
         thread {
-            val ok = SelfAdb.use(this) { k -> SelfAdb.run(k, Debloat.undoCommands(pkgs) + "settings delete secure screensaver_components"); true } ?: false
+            // Everything setup turned off, also from an earlier setup that never finished saving
+            val inv = io.github.mightyx3n.simpletv.setup.InventoryCollector.collect(this)
+            val inCategories = Debloat.categories.flatMap { c -> Debloat.packagesFor(c.id, inv, emptyList()).map { it.name } }.toSet()
+            val pkgs = (prefs.disabledPackages + inv.turnedOff.filter { it in inCategories }).distinct()
+            val ok = SelfAdb.use(this) { k -> SelfAdb.run(k, Debloat.undoCommands(pkgs) + "settings delete secure screensaver_components" + "settings delete secure screensaver_default_component"); true } ?: false
             runOnUiThread {
                 if (ok) {
                     prefs.disabledPackages = emptyList(); prefs.setupDone = false

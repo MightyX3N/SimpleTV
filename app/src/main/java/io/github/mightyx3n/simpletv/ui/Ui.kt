@@ -206,3 +206,41 @@ class TickBox(ctx: Context, on: Boolean) : TextView(ctx) {
         }
     }
 }
+
+/**
+ * Focused rows, tiles and buttons grow a little; containers clip what is drawn outside them, which cut the
+ * focus effect off. Applied to a whole screen (also to views added later): plain containers stop clipping, and
+ * each scrolling list gets a little room inside (padding) offset by the same amount outside (negative margin),
+ * so nothing moves but the grown item fits.
+ */
+object FocusRoom {
+    fun install(act: android.app.Activity) {
+        val root = act.window.decorView
+        root.viewTreeObserver.addOnGlobalLayoutListener { apply(root, act.dp(10)) }
+    }
+
+    private fun apply(v: View, room: Int) {
+        if (v !is android.view.ViewGroup) return
+        if (v.getTag(R.id.focus_room) == null) {
+            v.setTag(R.id.focus_room, true)
+            val scroller = v is android.widget.ScrollView || v is android.widget.HorizontalScrollView || v is androidx.recyclerview.widget.RecyclerView
+            if (scroller && v.clipChildren) {
+                // Sideways: room inside, same amount outside, so nothing moves. Top and bottom: a little room inside only,
+                // so a scrolled list never draws over what is above or below it.
+                val vRoom = room / 2
+                (v.layoutParams as? android.view.ViewGroup.MarginLayoutParams)?.let { lp ->
+                    lp.setMargins(lp.leftMargin - room, lp.topMargin, lp.rightMargin - room, lp.bottomMargin)
+                    v.layoutParams = lp
+                }
+                v.setPadding(v.paddingLeft + room, v.paddingTop + vRoom, v.paddingRight + room, v.paddingBottom + vRoom)
+                // The parent no longer clips, so the list clips its own drawing to its own area (room included):
+                // scrolled rows never spill over what is around the list
+                fun clipToSelf(view: View) { view.clipBounds = android.graphics.Rect(0, 0, view.width, view.height) }
+                clipToSelf(v)
+                v.addOnLayoutChangeListener { view, _, _, _, _, _, _, _, _ -> clipToSelf(view) }
+            } else if (!scroller) v.clipChildren = false
+            v.clipToPadding = false
+        }
+        for (i in 0 until v.childCount) apply(v.getChildAt(i), room)
+    }
+}

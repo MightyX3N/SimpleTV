@@ -69,6 +69,7 @@ class GuideActivity : Activity() {
         root.addView(body, lp(-1, 0, 1f))
         root.addView(text("Arrows · move     OK · watch now     Back · close guide", 11f, R.color.text_dim))
         setContentView(root)
+        io.github.mightyx3n.simpletv.ui.FocusRoom.install(this)
         times.addOnLayoutChangeListener { _, l, _, r, _, ol, _, or, _ -> if (r - l != or - ol) { timelineWidth = r - l; redraw() } }
         thread {
             val chs = Iptv.channels(this)

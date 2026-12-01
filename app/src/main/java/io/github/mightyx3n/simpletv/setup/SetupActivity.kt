@@ -30,6 +30,7 @@ import io.github.mightyx3n.simpletv.core.MakerScreen
 import io.github.mightyx3n.simpletv.core.Preset
 import io.github.mightyx3n.simpletv.core.SetupConfig
 import io.github.mightyx3n.simpletv.data.Prefs
+import io.github.mightyx3n.simpletv.data.ProblemLog
 import io.github.mightyx3n.simpletv.home.HomeActivity
 import io.github.mightyx3n.simpletv.iptv.Iptv
 import io.github.mightyx3n.simpletv.iptv.UsbPlaylists
@@ -72,7 +73,8 @@ class SetupActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = Prefs.of(this)
-        country = FreeTv.slugForCountryName(Locale.getDefault().getDisplayCountry(Locale.ENGLISH))
+        prefs.setupOpened = true
+        country = InventoryCollector.countrySlug()
         // Redo: start from the previous setup's choices and the channel sources already on the TV
         runCatching { SetupConfig.fromJson(prefs.setupConfig) }.getOrNull()?.let { cfg = it }
         val own = prefs.sources.firstOrNull { it.kind == "own" }
@@ -112,6 +114,7 @@ class SetupActivity : Activity() {
         right.addView(buttons, lp())
         root.addView(right, lp(0, -1, 1f))
         setContentView(root)
+        io.github.mightyx3n.simpletv.ui.FocusRoom.install(this)
         go(1)
     }
 
@@ -196,7 +199,11 @@ class SetupActivity : Activity() {
             done.addView(text((if (dbg) "✓" else "–") + " USB debugging turned on" + if (connected == true) " (works over the network on this TV)" else "", 11f, if (dbg) R.color.text else R.color.text_dim))
             done.addView(text((if (connected == true) "✓" else "–") + " SimpleTV set as the home app", 11f, if (connected == true) R.color.text else R.color.text_dim))
             when (connected) {
-                true -> setButtons("Continue without" to { withoutAccess = true; go(2) }, "Next" to { withoutAccess = false; go(2) })
+                true -> if (prefs.setupDone || prefs.disabledPackages.isNotEmpty())
+                    // Set up before: offer putting the TV back the way it was (asks first, in Settings › About)
+                    setButtons("Undo setup" to { startActivity(Intent(this, io.github.mightyx3n.simpletv.settings.SettingsActivity::class.java).putExtra("section", "about").putExtra("confirmUndo", true)) },
+                        "Continue without" to { withoutAccess = true; go(2) }, "Next" to { withoutAccess = false; go(2) })
+                else setButtons("Continue without" to { withoutAccess = true; go(2) }, "Next" to { withoutAccess = false; go(2) })
                 false -> setButtons("Open developer options" to { runCatching { startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)) }.onFailure { startActivity(Intent(Settings.ACTION_SETTINGS)) } },
                     "Continue without" to { withoutAccess = true; go(2) }, "Try again" to { connected = null; render(); tryConnect(::render) })
                 null -> setButtons("Continue without" to { withoutAccess = true; go(2) })
@@ -280,9 +287,10 @@ class SetupActivity : Activity() {
             box.addView(r, lp())
             if (idx == 0 && channelChoice == 0) {
                 val extra = hbox(10).apply { setPadding(dp(20), 0, 0, 0) }
-                val cp = pill("$countryName${if (country == FreeTv.slugForCountryName(Locale.getDefault().getDisplayCountry(Locale.ENGLISH))) " (from the TV)" else ""} ›") { pickCountry() }.apply { id = View.generateViewId() }
+                val cp = pill("$countryName${if (country == InventoryCollector.countrySlug()) " (from the TV)" else ""} ›") { pickCountry() }.apply { id = View.generateViewId() }
                 extra.addView(cp, LinearLayout.LayoutParams(-2, dp(34)))
                 r.nextFocusDownId = cp.id; cp.nextFocusUpId = r.id; lastExtra = cp
+                if (countryCount == -1) countryCount = null // couldn't load last time: try again
                 val info = text(countryCount?.let { "$it channels · guide for $countryName only" } ?: "Counting channels…", 11f, R.color.text_muted)
                 extra.addView(info)
                 box.addView(extra, lp())
@@ -321,7 +329,7 @@ class SetupActivity : Activity() {
                 if (list.isEmpty()) { Toast.makeText(this, "Couldn't load the country list", Toast.LENGTH_LONG).show(); return@runOnUiThread }
                 AlertDialog.Builder(this).setTitle("Free channels for").setItems(list.map { it.name }.toTypedArray()) { _, w ->
                     country = list[w].slug; countryCount = null; go(3)
-                }.show()
+                }.show().listView.setSelection(list.indexOfFirst { it.slug == country }.coerceAtLeast(0)) // opens on the current country
             }
         }
     }
@@ -341,12 +349,20 @@ class SetupActivity : Activity() {
 
         val presets = hbox(6)
         presets.addView(text("Preset", 11f, R.color.text_muted).apply { setPadding(0, 0, dp(6), 0) })
-        listOf(Preset.LIGHT to "Light", Preset.BARE_MINIMUM to "Bare minimum", Preset.CUSTOM to "Custom").forEach { (p, name) ->
+        listOf(Preset.LIGHT to "Light", Preset.BARE_MINIMUM to "Bare minimum", Preset.CUSTOM to "Custom", null to "Nothing").forEach { (p, name) ->
             presets.addView(pill(name) {
-                cfg = cfg.copy(preset = p)
-                if (p != Preset.CUSTOM) selected = cfg.categoriesToTurnOff().toMutableSet()
+                focusPreset = name
+                if (p == null) { cfg = cfg.copy(preset = Preset.CUSTOM, turnOff = emptySet()); selected = mutableSetOf() } // turns everything back on
+                else {
+                    cfg = cfg.copy(preset = p)
+                    if (p != Preset.CUSTOM) selected = cfg.categoriesToTurnOff().toMutableSet()
+                }
                 go(4)
-            }.apply { isSelected = cfg.preset == p }, LinearLayout.LayoutParams(-2, dp(32)))
+            }.apply {
+                isSelected = if (p == null) cfg.preset == Preset.CUSTOM && sel.isEmpty() else cfg.preset == p && (p != Preset.CUSTOM || sel.isNotEmpty())
+                if (focusPreset == name) presetToFocus = this
+            },
+                LinearLayout.LayoutParams(-2, dp(32)))
         }
         val total = Debloat.plan(inv, SetupConfig(Preset.CUSTOM, sel), keptScreens, "x").disable.size
         presets.addView(View(this), lp(0, 1, 1f))
@@ -362,9 +378,12 @@ class SetupActivity : Activity() {
             val n = counts[c.id] ?: 0
             if (n == 0) return@forEach
             val title = when (c.id) { "maker" -> "$maker apps & promotions"; "streaming" -> "Streaming apps ($n found)"; else -> c.title }
-            val r = Row(this, title, c.subtitle)
+            val off = Debloat.packagesFor(c.id, inv, keptScreens).count { it.name in inv.turnedOff }
+            val r = Row(this, title, c.subtitle + if (off > 0) " · $off off now" else "")
             r.addView(TickBox(this, c.id in sel), 0, LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(12) })
+            if (focusRow == c.id) rowToFocus = r
             r.setOnClickListener {
+                focusRow = c.id
                 if (c.id in sel) sel -= c.id else sel += c.id
                 cfg = cfg.copy(preset = Preset.CUSTOM, turnOff = sel.toSet())
                 go(4)
@@ -384,8 +403,14 @@ class SetupActivity : Activity() {
         }
         cols.addView(leftCol, lp(0, -2, 1f)); cols.addView(rightCol, lp(0, -2, 1f))
         content.addView(cols, lp())
-        first?.requestFocus()
+        // After picking a preset, focus stays on it; otherwise the first row
+        (presetToFocus ?: rowToFocus ?: first)?.requestFocus()
+        focusPreset = null; presetToFocus = null; focusRow = null; rowToFocus = null
     }
+    private var focusRow: String? = null
+    private var rowToFocus: View? = null
+    private var focusPreset: String? = null
+    private var presetToFocus: View? = null
 
     // ---------- 5. Finish ----------
     private fun finishStep() {
@@ -410,18 +435,43 @@ class SetupActivity : Activity() {
             fun say(s: String, p: Int) = runOnUiThread { lines.addView(text(s, 12f)); bar.progress = p }
             val inv = inventory ?: InventoryCollector.collect(this)
             var disabled = emptyList<String>()
+            // Choices are saved first, so channels and settings are kept even if turning apps off is interrupted
+            SetupApply.saveChoices(this, finalCfg, screens)
+            ProblemLog.add("Setup started on ${InventoryCollector.deviceName()} (Android ${android.os.Build.VERSION.RELEASE}) · ${finalCfg.categoriesToTurnOff().sorted()}")
             if (!withoutAccess) {
                 val plan = Debloat.plan(inv, finalCfg.copy(preset = Preset.CUSTOM, turnOff = finalCfg.categoriesToTurnOff()), screens, ComponentName(this, HomeActivity::class.java).flattenToShortString())
-                val res = SelfAdb.use(this) { k -> SelfAdb.run(k, plan.commands) }
-                if (res == null) {
-                    say("Couldn't connect to turn apps off. Nothing was turned off.", 40)
-                } else {
-                    disabled = res.filter { it.first.startsWith("pm disable-user") && it.second == 0 && !it.third.contains("Exception") }.map { it.first.substringAfterLast(' ') }
-                    val before = prefs.disabledPackages.size
-                    say(if (disabled.isEmpty() && before > 0) "✓ Nothing new to turn off · $before already off" else "✓ ${disabled.size} apps turned off", 40)
+                val total = plan.commands.size
+                val progress = runOnUiThreadAndGet { text("Connecting…", 11f, R.color.text_muted).also { lines.addView(it) } }
+                val res = SelfAdb.use(this) { k ->
+                    plan.commands.mapIndexed { i, cmd ->
+                        val what = when {
+                            cmd.startsWith("pm disable-user") -> "Turning off " + cmd.substringAfterLast(' ')
+                            cmd.startsWith("pm enable ") -> "Turning back on " + cmd.substringAfterLast(' ')
+                            else -> "Setting up SimpleTV"
+                        }
+                        runOnUiThread { progress.text = "$what (${i + 1} of $total)…"; bar.progress = 5 + 30 * i / total }
+                        val r = SelfAdb.run(k, listOf(cmd)).first()
+                        if (r.second != 0 || r.third.contains("Exception")) ProblemLog.add("Setup command failed (${r.second}): $cmd · ${r.third.trim().take(200)}")
+                        r
+                    }
                 }
-            }
-            SetupApply.apply(this, finalCfg, screens, prefs.disabledPackages + disabled)
+                runOnUiThread { lines.removeView(progress) }
+                if (res == null) {
+                    say("Couldn't connect to turn apps off. Nothing was changed.", 40)
+                    disabled = inv.turnedOff
+                } else {
+                    val ok = res.filter { it.second == 0 && !it.third.contains("Exception") }.map { it.first }
+                    val newlyOff = ok.filter { it.startsWith("pm disable-user") }.map { it.substringAfterLast(' ') }
+                    val backOn = ok.filter { it.startsWith("pm enable ") }.map { it.substringAfterLast(' ') }
+                    disabled = (Debloat.offAfter(inv, plan, newlyOff) + inv.turnedOff.filter { it in plan.enable && it !in backOn }).distinct()
+                    say(when {
+                        newlyOff.isEmpty() && backOn.isEmpty() -> "✓ No changes · ${disabled.size} apps off"
+                        else -> "✓ ${disabled.size} apps off" + (if (newlyOff.isNotEmpty()) " · ${newlyOff.size} turned off now" else "") +
+                            (if (backOn.isNotEmpty()) " · ${backOn.size} turned back on" else "")
+                    }, 40)
+                }
+            } else disabled = inv.turnedOff
+            SetupApply.finish(this, disabled)
             say(if (shown.isEmpty()) "✓ No maker settings screens to add on this TV" else "✓ ${shown.size} ${Debloat.makerName(inv.manufacturer)} settings screens added to SimpleTV's Settings", 60)
             when (channelChoice) {
                 0 -> say("✓ Free channels for ${FreeTv.displayName(country)} added · guide loading in the background", 80)
@@ -442,6 +492,14 @@ class SetupActivity : Activity() {
         }
     }
 
+    /** Runs [make] on the UI thread and waits for its result (for views made from a background thread). */
+    private fun <T> runOnUiThreadAndGet(make: () -> T): T {
+        val latch = java.util.concurrent.CountDownLatch(1); var out: T? = null
+        runOnUiThread { out = make(); latch.countDown() }
+        latch.await()
+        @Suppress("UNCHECKED_CAST") return out as T
+    }
+
     /** A long link shortened at the start ("…/path/playlist.m3u"), so the end that identifies it stays readable. */
     private fun shortLink(u: String) = u.removePrefix("https://").removePrefix("http://").let { if (it.length > 40) "…" + it.takeLast(39) else it }
 
@@ -454,18 +512,30 @@ class SetupActivity : Activity() {
 
 /** Saves setup choices on the TV. Used by setup on the TV and by the desktop installer through [ApplyActivity]. */
 object SetupApply {
-    fun apply(ctx: android.content.Context, cfg: SetupConfig, screens: List<MakerScreen>, disabled: List<String>) {
+    /** Settings screens, channels and the choices themselves: saved before anything is turned off. */
+    fun saveChoices(ctx: android.content.Context, cfg: SetupConfig, screens: List<MakerScreen>) {
         val p = Prefs.of(ctx)
         if (screens.isNotEmpty()) p.foundScreens = screens
         p.shownScreens = cfg.shownMakerScreens.toSet()
-        p.disabledPackages = disabled.distinct()
         p.setupConfig = cfg.toJson()
         if (cfg.channels.freeCountry.isNotBlank()) Iptv.addFree(ctx, cfg.channels.freeCountry)
         cfg.channels.ownPlaylistUrl.takeIf { it.isNotBlank() }?.let { u ->
             Iptv.addOwn(ctx, u, cfg.channels.ownGuideUrl, if (u.startsWith("file://")) "USB · " + u.substringAfterLast('/').substringBeforeLast('.') else "My playlist")
         }
-        p.setupDone = true
         Iptv.refreshInBackground(ctx)
+    }
+
+    fun apply(ctx: android.content.Context, cfg: SetupConfig, screens: List<MakerScreen>, disabled: List<String>) {
+        saveChoices(ctx, cfg, screens)
+        finish(ctx, disabled)
+    }
+
+    /** What is off now, and setup done. */
+    fun finish(ctx: android.content.Context, disabled: List<String>) {
+        val p = Prefs.of(ctx)
+        p.disabledPackages = disabled.distinct()
+        p.setupDone = true
+        ProblemLog.add("Setup finished · ${disabled.size} apps off")
     }
 }
 
@@ -489,8 +559,8 @@ class ApplyActivity : Activity() {
                 startActivity(Intent(this, SetupActivity::class.java).putExtra("config", intent.getStringExtra("config")))
             } else {
                 val inv = InventoryCollector.collect(this)
-                val disabled = intent.getStringExtra("disabled").orEmpty().split(',').filter { it.isNotBlank() }
-                SetupApply.apply(this, cfg, Debloat.findMakerScreens(inv), Prefs.of(this).disabledPackages + disabled)
+                val disabled = intent.getStringExtra("disabled").orEmpty().split(',').filter { it.isNotBlank() && it != "none" }
+                SetupApply.apply(this, cfg, Debloat.findMakerScreens(inv), disabled) // the installer sends the full list of what is off
                 startActivity(Intent(this, HomeActivity::class.java).putExtra("skipSetup", true).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP))
             }
         }

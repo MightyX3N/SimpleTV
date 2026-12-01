@@ -53,6 +53,7 @@ class HomeActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_home)
+        io.github.mightyx3n.simpletv.ui.FocusRoom.install(this)
         prefs = Prefs.of(this)
         tabInputs = findViewById(R.id.tabInputs)
         tabApps = findViewById(R.id.tabApps)
@@ -71,16 +72,29 @@ class HomeActivity : Activity() {
             }
         }
 
-        // Tabs switch when the remote moves onto them (Android's normal focus, no custom key handling).
-        tabInputs.setOnFocusChangeListener { _, f -> if (f) show(false) }
-        tabApps.setOnFocusChangeListener { _, f -> if (f) show(true) }
+        // Tabs change page only with OK, so Up from the row never switches page by itself
         tabInputs.setOnClickListener { show(false); focusFirst() }
         tabApps.setOnClickListener { show(true); focusFirst() }
         findViewById<Button>(R.id.settingsBtn).setOnClickListener { startActivity(Intent(this, SettingsActivity::class.java)) }
         findViewById<Button>(R.id.focusBtn).setOnClickListener { openProjectorScreen() }
 
-        if (!prefs.setupDone && savedInstanceState == null && !intent.getBooleanExtra("skipSetup", false)) {
+        // Setup opens by itself only on the very first start; after that, an unfinished setup is pointed out in the hints
+        if (!prefs.setupDone && !prefs.setupOpened && savedInstanceState == null && !intent.getBooleanExtra("skipSetup", false)) {
             startActivity(Intent(this, SetupActivity::class.java))
+        }
+    }
+
+    /** What had focus when the home screen was left: rebuilding the rows would otherwise drop focus on the tabs. */
+    private var leftFrom: Pair<RecyclerView?, Int>? = null
+
+    override fun onPause() {
+        super.onPause()
+        val f = currentFocus
+        leftFrom = when {
+            f == null -> null
+            f.parent === inputsRow -> inputsRow to inputsRow.getChildAdapterPosition(f)
+            f.parent === appsGrid -> appsGrid to appsGrid.getChildAdapterPosition(f)
+            else -> null to f.id
         }
     }
 
@@ -91,6 +105,18 @@ class HomeActivity : Activity() {
             firstResume = false
             onFirstShowAfterBoot()
             focusFirst()
+        } else leftFrom?.let { (rv, pos) ->
+            if (rv == null) findViewById<View>(pos)?.requestFocus()
+            else focusItem(rv, pos.coerceIn(0, ((rv.adapter?.itemCount ?: 1) - 1).coerceAtLeast(0)), tries = 10)
+        }
+    }
+
+    /** Focuses an item once the rebuilt row has laid it out (a few frames at most). */
+    private fun focusItem(rv: RecyclerView, pos: Int, tries: Int) {
+        rv.scrollToPosition(pos)
+        rv.post {
+            val v = rv.findViewHolderForAdapterPosition(pos)?.itemView
+            if (v != null) v.requestFocus() else if (tries > 0) rv.postDelayed({ focusItem(rv, pos, tries - 1) }, 30)
         }
     }
 
@@ -135,7 +161,7 @@ class HomeActivity : Activity() {
         hints.text = if (showingApps) "Arrows · choose     OK · open     Menu · hide app"
         else {
             val count = if (inputs.size > 1) " (${position + 1} of ${inputs.size})" else ""
-            "Left / Right · choose$count     OK · watch" + if (prefs.showAppsTab) "     Up · apps" else ""
+            "Left / Right · choose$count     OK · watch" + if (!prefs.setupDone) "     Setup isn't finished · Settings › About" else ""
         }
     }
 
@@ -144,7 +170,7 @@ class HomeActivity : Activity() {
         rv.post {
             val idx = if (!showingApps) inputs.indexOfFirst { it.key == prefs.lastInput }.coerceAtLeast(0) else 0
             rv.scrollToPosition(idx)
-            rv.post { rv.findViewHolderForAdapterPosition(idx)?.itemView?.requestFocus() ?: (if (showingApps) tabApps else tabInputs).requestFocus() }
+            if (rv.adapter?.itemCount ?: 0 > 0) focusItem(rv, idx, tries = 10) else (if (showingApps) tabApps else tabInputs).requestFocus()
         }
     }
 

@@ -126,6 +126,29 @@ https://example.com/dr2.m3u8
         assertTrue("com.netflix.ninja" in names)
     }
 
+    @Test fun redoListsAlreadyOffAppsAndTurnsUntickedBackOn() {
+        // An earlier setup turned off the Play Store (Bare minimum) and Google's launcher
+        val pkgs = inv.packages.map { if (it.name == "com.android.vending" || it.name == "com.google.android.apps.tv.launcherx") it.copy(enabled = false) else it }
+        val redo = inv.copy(packages = pkgs, turnedOff = listOf("com.android.vending", "com.google.android.apps.tv.launcherx"))
+        // Already-off apps still count in their categories, so they show (ticked) and can be unticked
+        assertTrue(Debloat.packagesFor("playstore", redo, emptyList()).any { it.name == "com.android.vending" })
+        // Light this time: the Play Store goes back on, the launcher stays off without a second disable
+        val plan = Debloat.plan(redo, SetupConfig(preset = Preset.LIGHT), Debloat.findMakerScreens(redo), "x/.y")
+        assertEquals(listOf("com.android.vending"), plan.enable)
+        assertTrue("pm enable com.android.vending" in plan.commands)
+        assertFalse(plan.commands.any { it == "pm disable-user --user 0 com.google.android.apps.tv.launcherx" })
+        assertTrue("com.google.android.apps.tv.launcherx" in Debloat.offAfter(redo, plan, emptyList()))
+        // Setup never changes the USB-files permission: changing it stops SimpleTV mid-setup
+        assertFalse(plan.commands.any { "MANAGE_EXTERNAL_STORAGE" in it })
+    }
+
+    @Test fun nothingPresetTurnsEverythingBackOn() {
+        val redo = inv.copy(turnedOff = listOf("com.google.android.apps.tv.dreamx"))
+        val plan = Debloat.plan(redo, SetupConfig(preset = Preset.CUSTOM, turnOff = emptySet()), emptyList(), "x/.y")
+        assertTrue(plan.disable.isEmpty())
+        assertEquals(listOf("com.google.android.apps.tv.dreamx"), plan.enable)
+    }
+
     @Test fun configRoundTrip() {
         val c = SetupConfig(preset = Preset.CUSTOM, turnOff = setOf("home"), channels = ChannelSetup(freeCountry = "denmark"))
         assertEquals(c, SetupConfig.decode(c.encode()))
