@@ -20,6 +20,7 @@ class App : Application() {
         super.onCreate()
         io.github.mightyx3n.simpletv.data.ProblemLog.init(this)
         runCatching { SelfAdb.init(this) }
+        runCatching { Iptv.dropFreeLists(this) }
         Iptv.scheduleDaily(this)
         registerReceiver(object : BroadcastReceiver() {
             override fun onReceive(c: Context, i: Intent) = CecWatcher.onScreenOn(c)

@@ -64,6 +64,21 @@ class Tv(val host: String, var port: Int = 5555) {
     var lines by mutableStateOf<List<String>>(emptyList())
     var done by mutableStateOf(false)
     var config by mutableStateOf<SetupConfig?>(null) // per-TV choices when not "same for all"
+    /** The name the TV announces on the network (e.g. "Living room"), and its model. */
+    var friendly by mutableStateOf<String?>(null)
+    var model by mutableStateOf<String?>(null)
+    /** Whether debugging answered on the network; a TV found only by name has it turned off. */
+    var debugging by mutableStateOf(false)
+
+    fun update(f: Discovery.Found) {
+        if (f.port != null) { if (!ready) port = f.port; debugging = true }
+        f.name?.let { friendly = it }
+        f.model?.let { if (model == null) model = it }
+        if (!ready) {
+            name = friendly ?: model ?: host
+            if (!waiting) status = if (debugging) "Found · tick to connect" else "USB debugging is off"
+        }
+    }
     private var kadb: Kadb? = null
 
     val address get() = "$host:$port"
@@ -74,14 +89,19 @@ class Tv(val host: String, var port: Int = 5555) {
         AdbKey.init()
         waiting = true
         status = "Press Allow on the TV"
-        val k = runCatching { Kadb.tryConnection(host, port) }.getOrNull()
+        // Waits up to two minutes for Allow; if it's missed or Cancel is pressed, ticking the TV again tries again
+        val attempt = java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r).apply { isDaemon = true } }
+        val k = runCatching { attempt.submit<Kadb> { Kadb.tryConnection(host, port) }.get(120, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull()
+        attempt.shutdown()
         waiting = false
-        if (k == null) { status = "Couldn't connect · turn on USB debugging"; ready = false; return@withContext false }
+        if (k == null) { selected = false; status = "No answer · tick to try again, then press Allow on the TV"; ready = false; return@withContext false }
         kadb = k
         status = "Reading the TV…"
         val man = sh("getprop ro.product.manufacturer").trim()
         val model = sh("getprop ro.product.model").trim()
-        name = if (model.startsWith(man, true)) model else "${man.replaceFirstChar(Char::uppercaseChar)} $model".trim()
+        val full = if (model.startsWith(man, true)) model else "${man.replaceFirstChar(Char::uppercaseChar)} $model".trim()
+        this@Tv.model = full
+        name = friendly ?: full
         refreshApp()
         ready = true
         status = when {
@@ -148,34 +168,61 @@ class Tv(val host: String, var port: Int = 5555) {
 }
 
 object Discovery {
-    /** Local IPv4 /24 networks of this PC. */
-    fun subnets(): List<String> = NetworkInterface.getNetworkInterfaces().toList()
-        .filter { it.isUp && !it.isLoopback && !it.isVirtual }
-        .flatMap { it.inetAddresses.toList() }
-        .filterIsInstance<Inet4Address>()
-        .map { it.hostAddress.substringBeforeLast('.') }
-        .distinct()
+    /** What the network says about one address: debugging open, and the TV's own name when it announces one. */
+    data class Found(val host: String, val port: Int? = null, val name: String? = null, val model: String? = null)
 
-    /** TVs with network debugging open on port 5555, plus Android 11+ wireless debugging found over mDNS. */
-    suspend fun scan(): List<Pair<String, Int>> = coroutineScope {
-        val port5555 = subnets().flatMap { net -> (1..254).map { "$net.$it" } }.map { ip ->
-            async(Dispatchers.IO) {
-                runCatching { Socket().use { s -> s.connect(InetSocketAddress(ip, 5555), 400) }; ip to 5555 }.getOrNull()
+    /** Adapters that are never where a TV is: virtual machines, WSL, VPNs and the like. */
+    private val virtualNames = Regex("(?i)vethernet|virtualbox|vmware|hyper-v|wsl|docker|vpn|tap-|tun|loopback|bluetooth|npcap|zerotier|hamachi|tailscale")
+
+    private fun lanAddresses(): List<Pair<NetworkInterface, Inet4Address>> =
+        runCatching { NetworkInterface.getNetworkInterfaces().toList() }.getOrDefault(emptyList())
+            .filter { runCatching { it.isUp && !it.isLoopback && !it.isVirtual }.getOrDefault(false) && !virtualNames.containsMatchIn(it.displayName + " " + it.name) }
+            .flatMap { ni -> ni.inetAddresses.toList().filterIsInstance<Inet4Address>().filter { !it.isLinkLocalAddress && !it.isLoopbackAddress }.map { ni to it } }
+
+    /** Local IPv4 /24 networks of this PC. */
+    fun subnets(): List<String> = lanAddresses().map { it.second.hostAddress.substringBeforeLast('.') }.distinct()
+
+    /**
+     * Looks for TVs and reports each one through [onFound] the moment it answers, instead of after the whole search:
+     * every address on the network is tried at once (port 5555, a third of a second each), and at the same time the
+     * network is asked over mDNS for Google TV / Android TV names (Cast and Remote services) and for wireless debugging.
+     */
+    suspend fun scan(onFound: (Found) -> Unit = {}): List<Found> = coroutineScope {
+        val out = java.util.concurrent.ConcurrentHashMap<String, Found>()
+        fun report(f: Found) {
+            val merged = out.merge(f.host, f) { a, b -> Found(a.host, a.port ?: b.port, a.name ?: b.name, a.model ?: b.model) }!!
+            onFound(merged)
+        }
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(128) { r -> Thread(r).apply { isDaemon = true } }
+        val ports = async(Dispatchers.IO) {
+            val jobs = subnets().flatMap { net -> (1..254).map { "$net.$it" } }.map { ip ->
+                pool.submit { if (runCatching { Socket().use { s -> s.connect(InetSocketAddress(ip, 5555), 350) } }.isSuccess) report(Found(ip, 5555)) }
             }
-        }.awaitAll().filterNotNull()
-        // Android 11+ wireless debugging announces itself over mDNS as _adb-tls-connect._tcp.
-        val mdns = async(Dispatchers.IO) {
-            NetworkInterface.getNetworkInterfaces().toList().filter { it.isUp && !it.isLoopback && !it.isVirtual }
-                .flatMap { it.inetAddresses.toList().filterIsInstance<Inet4Address>() }
-                .flatMap { addr ->
-                    runCatching {
-                        javax.jmdns.JmDNS.create(addr).use { j ->
-                            j.list("_adb-tls-connect._tcp.local.", 2500).flatMap { info -> info.inet4Addresses.map { it.hostAddress to info.port } }
+            jobs.forEach { runCatching { it.get() } }
+            pool.shutdown()
+        }
+        val mdns = lanAddresses().map { (_, addr) ->
+            async(Dispatchers.IO) {
+                runCatching {
+                    javax.jmdns.JmDNS.create(addr).use { j ->
+                        val types = listOf("_googlecast._tcp.local.", "_androidtvremote2._tcp.local.", "_adb-tls-connect._tcp.local.")
+                        val lists = types.map { t -> async(Dispatchers.IO) { t to runCatching { j.list(t, 3000).toList() }.getOrDefault(emptyList()) } }.awaitAll()
+                        lists.forEach { (t, infos) ->
+                            infos.forEach { info ->
+                                val ip = info.inet4Addresses.firstOrNull()?.hostAddress ?: return@forEach
+                                when {
+                                    t.startsWith("_adb") -> report(Found(ip, info.port))
+                                    t.startsWith("_googlecast") -> report(Found(ip, name = info.getPropertyString("fn")?.takeIf { it.isNotBlank() }, model = info.getPropertyString("md")?.takeIf { it.isNotBlank() }))
+                                    else -> report(Found(ip, name = info.name?.takeIf { it.isNotBlank() }))
+                                }
+                            }
                         }
-                    }.getOrDefault(emptyList())
+                    }
                 }
-        }.await()
-        (port5555 + mdns).distinctBy { it.first }
+            }
+        }
+        ports.await(); mdns.awaitAll()
+        out.values.toList()
     }
 }
 

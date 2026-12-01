@@ -233,7 +233,7 @@ class SettingsActivity : Activity() {
         panel.addView(label("INPUTS").apply { setPadding(0, dp(16), 0, dp(2)) })
         // Pinned apps are managed under Apps (mockup); only real inputs and TV channels here
         val items = HomeItems.tvInputs(this) +
-            (if (prefs.sources.isNotEmpty()) listOf(InputItem.Channels(Iptv.channelCount(this))) else emptyList())
+            (if (prefs.sources.isNotEmpty()) listOf(InputItem.Channels(prefs.sources.sumOf { it.channelCount })) else emptyList())
         if (items.isEmpty()) panel.addView(text("This TV doesn't report any inputs.", 12f, R.color.text_muted))
         items.forEach { item ->
             val custom = prefs.inputNames[item.key]?.takeIf { it.isNotBlank() }
@@ -287,13 +287,8 @@ class SettingsActivity : Activity() {
     private fun channelsSection() {
         panel.addView(label("CHANNEL SOURCES (M3U)"))
         prefs.sources.forEach { s ->
-            if (s.kind == "free") {
-                val guide = if (s.guideUrl.isNotBlank()) "guide for ${io.github.mightyx3n.simpletv.core.FreeTv.displayName(s.country)} only" else "no guide"
-                row(s.name, "Free-TV list on GitHub · ${s.channelCount} channels · $guide", "Countries ›") { sourceOptions(s) }
-            } else {
-                val short = if (s.playlistUrl.startsWith("file://")) "From USB · " + s.playlistUrl.substringAfterLast('/') else s.playlistUrl.replace(Regex("^https?://"), "").let { if (it.length > 40) it.take(14) + "…/" + it.substringAfterLast('/') else it }
-                row(s.name, "$short · ${s.channelCount} channels", (if (s.updatedAt > 0) "Updated " + DateUtils.getRelativeTimeSpanString(s.updatedAt).toString().lowercase() else "Not loaded yet") + " ›") { sourceOptions(s) }
-            }
+            val short = if (s.playlistUrl.startsWith("file://")) "From USB · " + s.playlistUrl.substringAfterLast('/') else s.playlistUrl.replace(Regex("^https?://"), "").let { if (it.length > 40) it.take(14) + "…/" + it.substringAfterLast('/') else it }
+            row(s.name, "$short · ${s.channelCount} channels", (if (s.updatedAt > 0) "Updated " + DateUtils.getRelativeTimeSpanString(s.updatedAt).toString().lowercase() else "Not loaded yet") + " ›") { sourceOptions(s) }
         }
         row("Add playlist", value = "Type URL · USB · from PC ›") { addPlaylist() }
         panel.addView(label("PROGRAM GUIDE (EPG)").apply { setPadding(0, dp(16), 0, dp(2)) })
@@ -321,27 +316,13 @@ class SettingsActivity : Activity() {
     }
 
     private fun sourceOptions(s: io.github.mightyx3n.simpletv.data.Source) {
-        val opts = if (s.kind == "free") arrayOf("Add another country", "Update now", "Remove") else arrayOf("Update now", "Remove")
+        val opts = arrayOf("Update now", "Remove")
         AlertDialog.Builder(this).setTitle(s.name).setItems(opts) { _, w ->
             when (opts[w]) {
-                "Add another country" -> pickCountry()
                 "Update now" -> refreshNow()
                 "Remove" -> { Iptv.removeSource(this, s.id); refresh() }
             }
         }.show()
-    }
-
-    private fun pickCountry() {
-        Toast.makeText(this, "Loading countries…", Toast.LENGTH_SHORT).show()
-        thread {
-            val list = Iptv.countries(this)
-            runOnUiThread {
-                if (list.isEmpty()) { Toast.makeText(this, "Couldn't load the country list. Check the internet connection.", Toast.LENGTH_LONG).show(); return@runOnUiThread }
-                AlertDialog.Builder(this).setTitle("Free channels for").setItems(list.map { it.name }.toTypedArray()) { _, w ->
-                    Iptv.addFree(this, list[w].slug); refreshNow(); refresh()
-                }.show().listView.setSelection(list.indexOfFirst { it.slug == io.github.mightyx3n.simpletv.setup.InventoryCollector.countrySlug() }.coerceAtLeast(0))
-            }
-        }
     }
 
     private fun input(title: String, hint: String, initial: String = "", onOk: (String) -> Unit) {
@@ -351,21 +332,20 @@ class SettingsActivity : Activity() {
     }
 
     private fun addPlaylist() {
-        AlertDialog.Builder(this).setTitle("Add playlist").setItems(arrayOf("Type the playlist link", "From USB", "Free channels for a country", "Send it from the desktop installer")) { _, w ->
+        AlertDialog.Builder(this).setTitle("Add playlist").setItems(arrayOf("Type the playlist link", "From USB", "Send it from the desktop installer")) { _, w ->
             when (w) {
                 0 -> input("Playlist link (.m3u)", "https://…/playlist.m3u") { url ->
                     if (url.startsWith("http")) { Iptv.addOwn(this, url, ""); refreshNow(); refresh() }
                 }
                 1 -> io.github.mightyx3n.simpletv.iptv.UsbPlaylists.pick(this) { url, name -> Iptv.addOwn(this, url, "", name); refreshNow(); refresh() }
-                2 -> pickCountry()
-                3 -> AlertDialog.Builder(this).setMessage("In the desktop installer, connect this TV and type the playlist and guide links under TV channels. They are sent straight to this TV.").setPositiveButton("OK", null).show()
+                2 -> AlertDialog.Builder(this).setMessage("In the desktop installer, connect this TV and type the playlist and guide links under TV channels. They are sent straight to this TV.").setPositiveButton("OK", null).show()
             }
         }.show()
     }
 
     private fun guideSource() {
         val own = prefs.sources.firstOrNull { it.kind == "own" }
-        if (own == null) { AlertDialog.Builder(this).setMessage("Free channels load the guide for their own country automatically. Add your own playlist to set a guide link by hand.").setPositiveButton("OK", null).show(); return }
+        if (own == null) { AlertDialog.Builder(this).setMessage("Add a playlist first. Its guide link can then be set here.").setPositiveButton("OK", null).show(); return }
         input("Guide link (.xml or .xml.gz)", "Leave empty to read it from the playlist", own.guideUrl) { url ->
             prefs.sources = prefs.sources.map { if (it.id == own.id) it.copy(guideUrl = url) else it }
             refreshNow(); refresh()
@@ -482,6 +462,8 @@ class SettingsActivity : Activity() {
         panel.addView(label("ABOUT THIS TV"))
         row(InventoryCollector.deviceName(), "Android ${android.os.Build.VERSION.RELEASE}", null) { }
         row("SimpleTV ${BuildConfig.VERSION_NAME}", "github.com/${BuildConfig.UPDATE_REPO}", null) { }
+        // Typed into the desktop installer's "Add by address" when the search doesn't find this TV
+        row("Network address", "For the desktop installer · needs USB debugging on", lanAddress() ?: "Not connected") { }
         if (prefs.bootMsLatest > 0) row("Start-up time", "From power-on to the home screen", formatBoot()) { }
         val other = prefs.visibleScreens().filter { it.kind == "other" }
         if (other.isNotEmpty()) {
@@ -499,6 +481,11 @@ class SettingsActivity : Activity() {
         val log = io.github.mightyx3n.simpletv.data.ProblemLog.read()
         row("Problem log", if (log.isBlank()) "Nothing has gone wrong" else "${log.lines().count { it.isNotBlank() }} entries · last: ${log.trim().lines().last().take(60)}", "›") { showProblemLog() }
     }
+
+    private fun lanAddress(): String? = runCatching {
+        java.net.NetworkInterface.getNetworkInterfaces().toList().filter { it.isUp && !it.isLoopback }
+            .flatMap { it.inetAddresses.toList() }.filterIsInstance<java.net.Inet4Address>().firstOrNull { it.isSiteLocalAddress }?.hostAddress
+    }.getOrNull()
 
     private fun showProblemLog() {
         val log = io.github.mightyx3n.simpletv.data.ProblemLog.read().trim().ifEmpty { "Nothing has gone wrong." }

@@ -14,11 +14,11 @@ import kotlinx.serialization.json.Json
 /** Where an app shows up: the Apps tab, the Inputs row, or nowhere. */
 enum class Placement { APPS, INPUTS, HIDDEN }
 
-/** A channel source: the free Free-TV list for a country, or the person's own playlist. */
+/** A channel source: a playlist the person added (link or USB file). */
 @Serializable
 data class Source(
     val id: String,
-    val kind: String, // "free" or "own"
+    val kind: String, // "own" ("free" was used up to 1.0.1)
     val name: String,
     val playlistUrl: String,
     val guideUrl: String = "",

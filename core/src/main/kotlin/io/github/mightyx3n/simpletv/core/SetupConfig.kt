@@ -9,8 +9,6 @@ enum class Preset { LIGHT, BARE_MINIMUM, CUSTOM }
 
 @Serializable
 data class ChannelSetup(
-    /** Free-TV country slug, e.g. "denmark"; empty = no free channels. */
-    val freeCountry: String = "",
     val ownPlaylistUrl: String = "",
     val ownGuideUrl: String = "",
 )

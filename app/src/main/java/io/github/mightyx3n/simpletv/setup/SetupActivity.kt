@@ -23,7 +23,6 @@ import io.github.mightyx3n.simpletv.R
 import io.github.mightyx3n.simpletv.adb.SelfAdb
 import io.github.mightyx3n.simpletv.core.ChannelSetup
 import io.github.mightyx3n.simpletv.core.Debloat
-import io.github.mightyx3n.simpletv.core.FreeTv
 import io.github.mightyx3n.simpletv.core.Inventory
 import io.github.mightyx3n.simpletv.core.M3u
 import io.github.mightyx3n.simpletv.core.MakerScreen
@@ -64,9 +63,7 @@ class SetupActivity : Activity() {
     private var screens: List<MakerScreen> = emptyList()
     private var shown = HashSet<String>()
     private var cfg = SetupConfig()
-    private var channelChoice = 0 // 0 free, 1 own, 2 none
-    private var country = ""
-    private var countryCount: Int? = null
+    private var channelChoice = 2 // 1 own playlist, 2 none
     private var ownUrl = ""
     private var ownGuide = ""
 
@@ -74,20 +71,15 @@ class SetupActivity : Activity() {
         super.onCreate(savedInstanceState)
         prefs = Prefs.of(this)
         prefs.setupOpened = true
-        country = InventoryCollector.countrySlug()
         // Redo: start from the previous setup's choices and the channel sources already on the TV
         runCatching { SetupConfig.fromJson(prefs.setupConfig) }.getOrNull()?.let { cfg = it }
         val own = prefs.sources.firstOrNull { it.kind == "own" }
-        val free = prefs.sources.firstOrNull { it.kind == "free" }
         if (own != null) { channelChoice = 1; ownUrl = own.playlistUrl; ownGuide = own.guideUrl }
-        else if (free != null) { channelChoice = 0; country = free.country.ifEmpty { country } }
-        else if (prefs.setupConfig.isNotBlank()) channelChoice = 2
         intent.getStringExtra("config")?.let { b64 ->
             // Sent by the desktop installer ("Send to the TV and finish there"): choices come filled in.
             runCatching { SetupConfig.decode(b64) }.getOrNull()?.let { c ->
                 cfg = c
-                country = c.channels.freeCountry.ifEmpty { country }
-                channelChoice = when { c.channels.ownPlaylistUrl.isNotBlank() -> 1; c.channels.freeCountry.isNotBlank() -> 0; else -> 2 }
+                channelChoice = if (c.channels.ownPlaylistUrl.isNotBlank()) 1 else 2
                 ownUrl = c.channels.ownPlaylistUrl; ownGuide = c.channels.ownGuideUrl
             }
         }
@@ -270,11 +262,9 @@ class SetupActivity : Activity() {
         titleView.text = "TV channels"
         subView.text = "Watch TV over the internet with a channel list and guide. Channel lists load from their links, never copied."
         setButtons("Back" to { go(2) }, "Next" to { go(if (withoutAccess) 5 else 4) }, focusLast = false)
-        val countryName = FreeTv.displayName(country)
         val opts = listOf(
-            Triple("Free channels for your country", "Free-to-air channels from the Free-TV list on GitHub. No account needed.", 0),
-            Triple("My own playlist", "The M3U link from your provider. Works together with the free channels.", 1),
-            Triple("No TV channels", "The TV channels tile stays hidden.", 2),
+            Triple("My own playlist", "An M3U link from your provider, or a playlist file on USB.", 1),
+            Triple("No TV channels", "The TV channels tile stays hidden. A playlist can be added later in Settings.", 2),
         )
         // Android's focus search prefers the full-width row below over the smaller buttons under a row,
         // so the buttons are linked with the standard next-focus ids (no custom key handling).
@@ -285,20 +275,6 @@ class SetupActivity : Activity() {
             lastExtra?.let { e -> r.nextFocusUpId = e.id; e.nextFocusDownId = r.id; lastExtra = null }
             r.setOnClickListener { channelChoice = idx; go(3) }
             box.addView(r, lp())
-            if (idx == 0 && channelChoice == 0) {
-                val extra = hbox(10).apply { setPadding(dp(20), 0, 0, 0) }
-                val cp = pill("$countryName${if (country == InventoryCollector.countrySlug()) " (from the TV)" else ""} ›") { pickCountry() }.apply { id = View.generateViewId() }
-                extra.addView(cp, LinearLayout.LayoutParams(-2, dp(34)))
-                r.nextFocusDownId = cp.id; cp.nextFocusUpId = r.id; lastExtra = cp
-                if (countryCount == -1) countryCount = null // couldn't load last time: try again
-                val info = text(countryCount?.let { "$it channels · guide for $countryName only" } ?: "Counting channels…", 11f, R.color.text_muted)
-                extra.addView(info)
-                box.addView(extra, lp())
-                if (countryCount == null) thread {
-                    val n = runCatching { M3u.parse(Iptv.fetchText(FreeTv.countryFor(country).playlistUrl)).channels.size }.getOrNull()
-                    runOnUiThread { countryCount = n ?: -1; if (step == 3) info.text = if (n != null) "$n channels · guide for $countryName only" else "Couldn't load the list for $countryName" }
-                }
-            }
             if (idx == 1 && channelChoice == 1) {
                 val extra = hbox(10).apply { setPadding(dp(20), 0, 0, 0) }
                 // Mockup: "Type the playlist link" · "From USB" · "or send it from the desktop installer"
@@ -320,18 +296,6 @@ class SetupActivity : Activity() {
         val e = EditText(this).apply { setText(initial); inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI; setSingleLine() }
         AlertDialog.Builder(this).setTitle(title).setView(FrameLayout(this).apply { setPadding(dp(20), dp(8), dp(20), 0); addView(e) })
             .setPositiveButton("OK") { _, _ -> onOk(e.text.toString().trim()) }.setNegativeButton("Cancel", null).show()
-    }
-
-    private fun pickCountry() {
-        thread {
-            val list = Iptv.countries(this)
-            runOnUiThread {
-                if (list.isEmpty()) { Toast.makeText(this, "Couldn't load the country list", Toast.LENGTH_LONG).show(); return@runOnUiThread }
-                AlertDialog.Builder(this).setTitle("Free channels for").setItems(list.map { it.name }.toTypedArray()) { _, w ->
-                    country = list[w].slug; countryCount = null; go(3)
-                }.show().listView.setSelection(list.indexOfFirst { it.slug == country }.coerceAtLeast(0)) // opens on the current country
-            }
-        }
     }
 
     // ---------- 4. What to turn off ----------
@@ -425,7 +389,6 @@ class SetupActivity : Activity() {
         box.addView(lines)
         val startTime = System.currentTimeMillis()
         val channelsCfg = when (channelChoice) {
-            0 -> ChannelSetup(freeCountry = country)
             1 -> ChannelSetup(ownPlaylistUrl = ownUrl, ownGuideUrl = ownGuide)
             else -> ChannelSetup()
         }
@@ -473,11 +436,7 @@ class SetupActivity : Activity() {
             } else disabled = inv.turnedOff
             SetupApply.finish(this, disabled)
             say(if (shown.isEmpty()) "✓ No maker settings screens to add on this TV" else "✓ ${shown.size} ${Debloat.makerName(inv.manufacturer)} settings screens added to SimpleTV's Settings", 60)
-            when (channelChoice) {
-                0 -> say("✓ Free channels for ${FreeTv.displayName(country)} added · guide loading in the background", 80)
-                1 -> say("✓ Your playlist added · guide loading in the background", 80)
-                else -> say("✓ No TV channels", 80)
-            }
+            say(if (channelChoice == 1 && ownUrl.isNotBlank()) "✓ Your playlist added · guide loading in the background" else "✓ No TV channels", 80)
             if (!withoutAccess) say("✓ SimpleTV is the home app", 90)
             val before = prefs.bootMsBeforeSetup
             say("✓ Start-up time measured: " + (if (before > 0) "%.0f s before".format(before / 1000.0) else "not measured yet") + " → shown after the next restart", 100)
@@ -518,7 +477,6 @@ object SetupApply {
         if (screens.isNotEmpty()) p.foundScreens = screens
         p.shownScreens = cfg.shownMakerScreens.toSet()
         p.setupConfig = cfg.toJson()
-        if (cfg.channels.freeCountry.isNotBlank()) Iptv.addFree(ctx, cfg.channels.freeCountry)
         cfg.channels.ownPlaylistUrl.takeIf { it.isNotBlank() }?.let { u ->
             Iptv.addOwn(ctx, u, cfg.channels.ownGuideUrl, if (u.startsWith("file://")) "USB · " + u.substringAfterLast('/').substringBeforeLast('.') else "My playlist")
         }

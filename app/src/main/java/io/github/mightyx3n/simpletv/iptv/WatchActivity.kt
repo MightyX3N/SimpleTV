@@ -91,7 +91,7 @@ class WatchActivity : Activity() {
             runOnUiThread {
                 channels = all
                 if (channels.isEmpty()) {
-                    message.text = "No channels yet.\nAdd free channels or a playlist in Settings › TV channels."
+                    message.text = "No channels yet.\nAdd a playlist in Settings › TV channels."
                     message.visibility = View.VISIBLE
                     return@runOnUiThread
                 }
@@ -187,7 +187,13 @@ class WatchActivity : Activity() {
      */
     private fun ensurePlayer(): ExoPlayer? {
         player?.let { return it }
-        val p = runCatching { ExoPlayer.Builder(this).build() }.getOrNull() ?: return null
+        // A small buffer (a few seconds instead of up to 50 s and ~130 MB) so a 2 GB TV keeps plenty of memory free
+        val load = androidx.media3.exoplayer.DefaultLoadControl.Builder()
+            .setBufferDurationsMs(4_000, 15_000, 1_500, 3_000)
+            .setTargetBufferBytes(16 * 1024 * 1024)
+            .setPrioritizeTimeOverSizeThresholds(false)
+            .build()
+        val p = runCatching { ExoPlayer.Builder(this).setLoadControl(load).build() }.getOrNull() ?: return null
         player = p
         playerView.player = p
         p.addListener(object : Player.Listener {
@@ -234,7 +240,7 @@ class WatchActivity : Activity() {
         val http = ((error?.cause as? androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException)?.responseCode)
         val why = when {
             Iptv.isYouTube(ch.url) -> "This channel is a YouTube stream, which only plays in the YouTube app."
-            http == 403 || http == 451 -> "Blocked here: this channel only plays inside its own country."
+            http == 401 || http == 403 || http == 451 -> "The channel refused to play here (error $http). It may need a sign-in or only play in its own country."
             http == 404 || http == 410 -> "This channel's link no longer works."
             error == null || error.errorCode in listOf(PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED, PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED) ->
                 "This channel uses a format SimpleTV can't play."
@@ -370,14 +376,19 @@ class WatchActivity : Activity() {
         intent.getStringExtra("channel")?.let { id -> channels.indexOfFirst { it.id == id }.takeIf { it >= 0 }?.let { play(it) } }
     }
 
+    // Leaving the screen lets go of the player completely, so nothing keeps the video decoder, memory or network busy
+    // while the home screen is showing; coming back starts the same channel again.
     override fun onStop() {
         super.onStop()
-        player?.pause()
+        generation++
+        player?.let { playerView.player = null; it.release() }
+        player = null
     }
 
     override fun onStart() {
         super.onStart()
-        player?.play()
+        val (ch, asHls, _) = current ?: return
+        if (player == null) startChannel(ch, asHls, retried = false)
     }
 
     override fun onDestroy() {

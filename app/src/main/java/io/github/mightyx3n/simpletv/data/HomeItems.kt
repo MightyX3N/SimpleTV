@@ -9,7 +9,6 @@ import android.media.tv.TvContract
 import android.media.tv.TvInputInfo
 import android.media.tv.TvInputManager
 import io.github.mightyx3n.simpletv.R
-import io.github.mightyx3n.simpletv.iptv.Iptv
 
 /** Everything that can be a tile in the Inputs row. */
 sealed class InputItem {
@@ -128,8 +127,8 @@ object HomeItems {
         val out = ArrayList<InputItem>()
         out += tvInputs(ctx)
         apps(ctx).filter { p.placement(it.pkg) == Placement.INPUTS }.forEach { out += InputItem.App(it.pkg, it.label) }
-        val count = Iptv.channelCount(ctx)
-        if (p.sources.isNotEmpty()) out += InputItem.Channels(count)
+        // The count saved with each playlist: the database is never read on the main thread
+        if (p.sources.isNotEmpty()) out += InputItem.Channels(p.sources.sumOf { it.channelCount })
         return out
     }
 

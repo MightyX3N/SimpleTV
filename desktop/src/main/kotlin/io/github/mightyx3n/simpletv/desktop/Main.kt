@@ -38,7 +38,6 @@ import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import io.github.mightyx3n.simpletv.core.ChannelSetup
 import io.github.mightyx3n.simpletv.core.Debloat
-import io.github.mightyx3n.simpletv.core.FreeTv
 import io.github.mightyx3n.simpletv.core.M3u
 import io.github.mightyx3n.simpletv.core.Preset
 import io.github.mightyx3n.simpletv.core.SetupConfig
@@ -76,10 +75,7 @@ object S {
     var sameChannels by mutableStateOf(true)
     var sameTurnOff by mutableStateOf(true)
     var tab by mutableStateOf(0)
-    var countries by mutableStateOf<List<FreeTv.Country>>(emptyList())
-    /** Channel names in the chosen free country's list (null while loading / if it couldn't load). */
-    var preview by mutableStateOf<Triple<String, Boolean, List<String>?>?>(null)
-    var channelChoice by mutableStateOf(0) // 0 free, 1 own, 2 none
+    var channelChoice by mutableStateOf(2) // 1 own playlist, 2 none
     var manualAddress by mutableStateOf("")
     var pairingCode by mutableStateOf("")
     var profileName by mutableStateOf("Living room")
@@ -95,13 +91,7 @@ private val QUICK = listOf("Connect TVs", "Send to TV", "Finish on the TV")
 @Composable
 fun Installer() {
     val scope = rememberCoroutineScope()
-    LaunchedEffect(Unit) {
-        S.scanning = true
-        val found = Discovery.scan()
-        found.forEach { (h, p) -> if (S.tvs.none { it.host == h }) S.tvs += Tv(h, p) }
-        S.scanning = false
-        S.countries = withContext(Dispatchers.IO) { FreeTv.loadCountries { Net.get(it) } }
-    }
+    LaunchedEffect(Unit) { search() }
     Row(Modifier.fillMaxSize()) {
         val steps = if (S.full) FULL else QUICK
         Sidebar(steps, S.step) {
@@ -158,7 +148,14 @@ fun ConnectScreen() {
         Btn("Next", primary = true, enabled = S.selected.isNotEmpty() && S.busy.isEmpty()) { scope.launch { prepare() } }
     }) {
         Label("Found on your network")
-        if (S.tvs.isEmpty()) T(if (S.scanning) "Looking for TVs with USB debugging on…" else "No TVs found. Add one by address below.", 14, C.muted)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            T(when {
+                S.scanning -> "Searching… TVs appear here as they answer"
+                S.tvs.isEmpty() -> "No TVs found. Check that the PC and TV are on the same network, or add the TV by its address below (SimpleTV › Settings › About shows it)."
+                else -> "${S.tvs.size} found"
+            }, 14, C.muted, modifier = Modifier.weight(1f))
+            if (!S.scanning) SmallBtn("Search again") { scope.launch { search() } }
+        }
         S.tvs.forEach { tv ->
             Row(
                 Modifier.fillMaxWidth().height(56.dp).clip(RoundedCornerShape(12.dp)).background(if (tv.selected) C.hi else C.card)
@@ -166,8 +163,11 @@ fun ConnectScreen() {
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp),
             ) {
                 androidx.compose.material3.Checkbox(tv.selected, { toggle(tv, scope) }, Modifier.size(18.dp))
-                T(tv.name, 15, weight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                T(tv.status, 13, if (tv.ready) C.green else if (tv.waiting) C.amber else C.muted)
+                Column(Modifier.weight(1f)) {
+                    T(tv.name, 15, weight = FontWeight.SemiBold)
+                    tv.model?.takeIf { it != tv.name }?.let { T(it, 12, C.dim) }
+                }
+                T(tv.status, 13, if (tv.ready) C.green else if (tv.waiting || !tv.debugging) C.amber else C.muted)
                 T(tv.host, 13, C.muted, mono = true, modifier = Modifier.width(110.dp))
             }
         }
@@ -185,7 +185,7 @@ fun ConnectScreen() {
                     S.profile = p.takeIf { it != "None" }
                     S.profile?.let { Profiles.load(it) }?.let { c ->
                         S.cfg = c
-                        S.channelChoice = when { c.channels.ownPlaylistUrl.isNotBlank() -> 1; c.channels.freeCountry.isNotBlank() -> 0; else -> 2 }
+                        S.channelChoice = if (c.channels.ownPlaylistUrl.isNotBlank()) 1 else 2
                     }
                 }
             }
@@ -198,7 +198,21 @@ fun ConnectScreen() {
     }
 }
 
+/** Searches the network; TVs show up in the list one by one as they answer. */
+suspend fun search() {
+    if (S.scanning) return
+    S.scanning = true
+    val found = kotlinx.coroutines.channels.Channel<Discovery.Found>(kotlinx.coroutines.channels.Channel.UNLIMITED)
+    kotlinx.coroutines.coroutineScope {
+        val reader = launch { for (f in found) S.tvs.firstOrNull { it.host == f.host }?.update(f) ?: run { S.tvs += Tv(f.host, f.port ?: 5555).also { it.update(f) } } }
+        withContext(Dispatchers.IO) { Discovery.scan { found.trySend(it) } }
+        found.close(); reader.join()
+    }
+    S.scanning = false
+}
+
 private fun toggle(tv: Tv, scope: kotlinx.coroutines.CoroutineScope) {
+    if (!tv.debugging && !tv.ready) { tv.selected = false; tv.status = "Turn on USB debugging on this TV first, then press Search again"; return }
     tv.selected = !tv.selected
     if (tv.selected && !tv.ready && !tv.waiting) scope.launch { tv.connect() }
 }
@@ -211,12 +225,12 @@ private suspend fun addManual() {
         // Android 11+ wireless debugging: the address shown with the pairing code is a pairing port, not the connect port.
         val ok = runCatching { AdbKey.init(); com.flyfishxu.kadb.Kadb.pair(host, port, S.pairingCode.trim()) }.isSuccess
         if (!ok) { S.error = "Pairing failed. Check the code and the address shown next to it on the TV."; return }
-        val connectPort = Discovery.scan().firstOrNull { it.first == host }?.second ?: 5555
+        val connectPort = Discovery.scan().firstOrNull { it.host == host && it.port != null && it.port != 5555 }?.port ?: 5555
         val tv = S.tvs.firstOrNull { it.host == host } ?: Tv(host, connectPort).also { S.tvs += it }
-        tv.port = connectPort; tv.selected = true; tv.connect()
+        tv.port = connectPort; tv.debugging = true; tv.selected = true; tv.connect()
     } else {
         val tv = S.tvs.firstOrNull { it.host == host } ?: Tv(host, port).also { S.tvs += it }
-        tv.selected = true; tv.connect()
+        tv.port = port; tv.debugging = true; tv.selected = true; tv.connect()
     }
     S.manualAddress = ""; S.pairingCode = ""
 }
@@ -230,9 +244,6 @@ private suspend fun prepare() {
         S.busy = "Installing SimpleTV on ${tv.name}…"
         val r = withContext(Dispatchers.IO) { runCatching { tv.install(apk); if (S.full) tv.loadInventory() } }
         if (r.isFailure) { S.busy = ""; S.error = "${tv.name}: ${r.exceptionOrNull()?.message}"; return }
-    }
-    if (S.cfg.channels.freeCountry.isEmpty() && S.channelChoice == 0) {
-        S.cfg = S.cfg.copy(channels = S.cfg.channels.copy(freeCountry = S.selected.firstNotNullOfOrNull { it.inventory?.country } ?: "denmark"))
     }
     S.busy = ""; S.tab = 0; S.step = 2
 }
@@ -270,47 +281,13 @@ fun ChannelsScreen() {
             }
         }) { S.tab = it }
         val c = S.cfg.channels
-        OptionBox(S.channelChoice == 0, "Free channels for your country", "Free-to-air channels from the Free-TV list on GitHub. No account or subscription.", { S.channelChoice = 0 }) {
-            val slug = c.freeCountry
-            LaunchedEffect(slug) {
-                if (slug.isBlank() || S.preview?.first == slug) return@LaunchedEffect
-                S.preview = Triple(slug, false, null)
-                val names = withContext(Dispatchers.IO) { runCatching { M3u.parse(Net.get(FreeTv.countryFor(slug).playlistUrl)).channels.map { it.name } }.getOrNull() }
-                if (S.cfg.channels.freeCountry == slug) S.preview = Triple(slug, true, names)
-            }
-            // Mockup: Country | Found: N channels · guide: <country> only | first channel names + N more
-            Row(horizontalArrangement = Arrangement.spacedBy(28.dp), verticalAlignment = Alignment.Bottom) {
-                val tvCountry = S.selected.firstOrNull()?.inventory?.country
-                Select("Country", S.countries, S.countries.firstOrNull { it.slug == slug }, { it.name + if (it.slug == tvCountry) " (from the TV)" else "" }, 240) {
-                    S.cfg = S.cfg.copy(channels = c.copy(freeCountry = it.slug))
-                }
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    T("Found", 13, C.soft)
-                    val p = S.preview?.takeIf { it.first == slug }
-                    val name = FreeTv.displayName(slug.ifEmpty { "-" })
-                    T(when {
-                        slug.isBlank() -> "Choose a country"
-                        p == null || !p.second -> "Counting channels…"
-                        p.third == null -> "Couldn't load the list · guide: $name only"
-                        else -> "${p.third!!.size} channels · guide: $name only"
-                    }, 14, C.muted, modifier = Modifier.height(40.dp).wrapContentHeight(Alignment.CenterVertically))
-                }
-            }
-            S.preview?.takeIf { it.first == slug }?.third?.takeIf { it.isNotEmpty() }?.let { names ->
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    names.take(4).forEach { Chip(it) }
-                    if (names.size > 4) Chip("+ ${names.size - 4} more", C.dim)
-                }
-            }
-            T("Add more countries later in SimpleTV's settings.", 12, C.dim)
-        }
-        OptionBox(S.channelChoice == 1, "My own playlist", "Paste the M3U link from your provider. Both playlists can be used together.", { S.channelChoice = 1 }) {
+        OptionBox(S.channelChoice == 1, "My own playlist", "Paste the M3U link from your provider. A playlist file on USB can be picked on the TV.", { S.channelChoice = 1 }) {
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Field("", c.ownPlaylistUrl, "Playlist URL (.m3u)", 360) { S.cfg = S.cfg.copy(channels = S.cfg.channels.copy(ownPlaylistUrl = it)) }
                 Field("", c.ownGuideUrl, "Guide URL (.xml) – optional", 280) { S.cfg = S.cfg.copy(channels = S.cfg.channels.copy(ownGuideUrl = it)) }
             }
         }
-        OptionBox(S.channelChoice == 2, "No TV channels", "The TV channels tile stays hidden.", { S.channelChoice = 2 }) {}
+        OptionBox(S.channelChoice == 2, "No TV channels", "The TV channels tile stays hidden. A playlist can be added later in SimpleTV's settings.", { S.channelChoice = 2 }) {}
     }
 }
 
@@ -318,8 +295,7 @@ private fun applyChannelChoice() {
     val c = S.cfg.channels
     S.cfg = S.cfg.copy(channels = when (S.channelChoice) {
         // Only what's chosen on screen is sent: a hidden choice must never add channels
-        0 -> c.copy(ownPlaylistUrl = "", ownGuideUrl = "")
-        1 -> c.copy(freeCountry = "")
+        1 -> c
         else -> ChannelSetup()
     })
 }
@@ -423,10 +399,7 @@ private suspend fun installAll() {
                     else "✓ ${disabled.size} apps off" + (if (newlyOff.isNotEmpty()) " · ${newlyOff.size} turned off now" else "") +
                         (if (backOn.isNotEmpty()) " · ${backOn.size} turned back on" else ""), 0.75f)
                 say(if (tv.screens.isEmpty()) "✓ No maker settings screens to add on this TV" else "✓ ${tv.shown.size} maker settings screens added", 0.8f)
-                when {
-                    cfg.channels.ownPlaylistUrl.isNotBlank() -> say("✓ Your playlist added", 0.85f)
-                    cfg.channels.freeCountry.isNotBlank() -> say("✓ Free channels for ${FreeTv.displayName(cfg.channels.freeCountry)} added", 0.85f)
-                }
+                say(if (cfg.channels.ownPlaylistUrl.isNotBlank()) "✓ Your playlist added" else "✓ No TV channels", 0.85f)
                 tv.sh("am start -n $PKG/.setup.ApplyActivity --es config ${cfg.encode()} --es disabled ${disabled.joinToString(",").ifEmpty { "none" }}")
                 say("✓ SimpleTV is the home app", 1f)
                 tv.refreshApp()
@@ -483,9 +456,7 @@ fun SendScreen() {
             Label("TV channels")
             Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.Bottom) {
                 val c = S.cfg.channels
-                val none = FreeTv.Country("", "None")
-                Select("Free channels", listOf(none) + S.countries, S.countries.firstOrNull { it.slug == c.freeCountry } ?: none, { it.name }, 220) { S.cfg = S.cfg.copy(channels = c.copy(freeCountry = it.slug)) }
-                Field("Own playlist (optional)", c.ownPlaylistUrl, "https://…/playlist.m3u", 300) { S.cfg = S.cfg.copy(channels = S.cfg.channels.copy(ownPlaylistUrl = it)) }
+                Field("Own playlist (optional)", c.ownPlaylistUrl, "https://…/playlist.m3u", 420) { S.cfg = S.cfg.copy(channels = S.cfg.channels.copy(ownPlaylistUrl = it)) }
                 Field("Guide link (optional)", c.ownGuideUrl, "https://…/guide.xml", 220) { S.cfg = S.cfg.copy(channels = S.cfg.channels.copy(ownGuideUrl = it)) }
             }
             T("Typing links is easier here than with a remote.", 12, C.dim)
@@ -503,7 +474,7 @@ private suspend fun sendToTv() {
             tv.sh("am start -n $PKG/.setup.ApplyActivity --es config ${cfg.encode()}")
             tv.app = tv.app?.copy(setupDone = false) // wait for this setup, not an earlier one
             tv.lines = listOf("✓ SimpleTV ${tv.app?.version ?: ""} on the TV · your settings kept", "✓ Debugging access given to SimpleTV for this setup",
-                "✓ Choices sent: " + listOf("Light", "Bare minimum", "Fine-tune on the TV")[S.cfg.preset.ordinal] + (if (cfg.channels.freeCountry.isNotBlank()) " · free channels for ${FreeTv.displayName(cfg.channels.freeCountry)}" else ""))
+                "✓ Choices sent: " + listOf("Light", "Bare minimum", "Fine-tune on the TV")[S.cfg.preset.ordinal] + (if (cfg.channels.ownPlaylistUrl.isNotBlank()) " · your playlist" else ""))
         }
     } }
     S.busy = ""

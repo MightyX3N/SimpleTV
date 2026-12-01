@@ -10,7 +10,6 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import android.util.Xml
-import io.github.mightyx3n.simpletv.core.FreeTv
 import io.github.mightyx3n.simpletv.core.M3u
 import io.github.mightyx3n.simpletv.core.Programme
 import io.github.mightyx3n.simpletv.core.Xmltv
@@ -37,6 +36,8 @@ data class ChannelRow(
 )
 
 private class Db(ctx: Context) : SQLiteOpenHelper(ctx, "channels.db", null, 1) {
+    // Write-ahead logging: reading channels never waits for a guide update that is writing
+    override fun onConfigure(db: SQLiteDatabase) { db.enableWriteAheadLogging() }
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE channels(id TEXT PRIMARY KEY, source TEXT, sort INTEGER, name TEXT, url TEXT, tvg_id TEXT, logo TEXT, grp TEXT, ua TEXT, ref TEXT, num INTEGER)")
         db.execSQL("CREATE TABLE programmes(tvg_id TEXT, start INTEGER, stop INTEGER, title TEXT, descr TEXT)")
@@ -105,7 +106,7 @@ object Iptv {
         return out
     }
 
-    private val sourceOrder = listOf("free", "own")
+    private val sourceOrder = listOf("own")
 
     /** Downloads a source's playlist and replaces its channels. Returns the updated source. */
     fun refreshSource(ctx: Context, s: Source): Source {
@@ -129,7 +130,6 @@ object Iptv {
         }
         val guide = when {
             s.kind == "own" && s.guideUrl.isNotBlank() -> s.guideUrl
-            s.kind == "free" -> FreeTv.guidesForPlaylist(playlist).joinToString(",")
             else -> playlist.guideUrls.joinToString(",")
         }
         return s.copy(channelCount = playlist.channels.size, updatedAt = System.currentTimeMillis(), guideUrl = guide)
@@ -145,7 +145,11 @@ object Iptv {
         p.sources = p.sources.map { s -> runCatching { refreshSource(ctx, s) }.getOrDefault(s) }
     }
 
-    /** Reads each guide file bit by bit and keeps only this week's programmes for channels in the playlists. */
+    /**
+     * Downloads each guide file to the cache first, then reads it bit by bit and keeps only this week's programmes for
+     * channels in the playlists. Nothing holds the database while downloading, and rows are written in small batches,
+     * so the home screen and the player are never kept waiting by a slow or huge guide file.
+     */
     fun updateGuide(ctx: Context): Int {
         val p = Prefs.of(ctx)
         val wanted = channels(ctx, includeHidden = true).map { it.tvgId }.filter { it.isNotEmpty() }.toSet()
@@ -153,35 +157,43 @@ object Iptv {
         val now = System.currentTimeMillis()
         val from = now - 6 * 3_600_000L
         val to = now + 7 * 86_400_000L
-        val w = db(ctx).writableDatabase
-        var total = 0
         val urls = p.sources.flatMap { it.guideUrl.split(',') }.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         if (urls.isEmpty()) return 0
-        w.beginTransaction()
-        try {
-            w.delete("programmes", null, null)
-            urls.forEach { url ->
-                runCatching {
-                    open(url).use { input ->
-                        val parser = Xml.newPullParser().apply { setInput(input, null) }
-                        val batch = ArrayList<Programme>(500)
-                        fun flush() {
-                            batch.forEach { pr ->
-                                w.insert("programmes", null, ContentValues().apply {
-                                    put("tvg_id", pr.channelId); put("start", pr.startMs); put("stop", pr.stopMs)
-                                    put("title", pr.title); put("descr", pr.description)
-                                })
-                            }
-                            batch.clear()
-                        }
-                        total += Xmltv.read(parser, wanted, from, to) { pr -> batch += pr; if (batch.size >= 500) flush() }
-                        flush()
-                    }
+        val files = urls.mapIndexedNotNull { i, url ->
+            runCatching {
+                val f = java.io.File(ctx.cacheDir, "guide-$i.xml")
+                open(url).use { input -> f.outputStream().use { input.copyTo(it) } }
+                f
+            }.onFailure { io.github.mightyx3n.simpletv.data.ProblemLog.add("Guide didn't load: ${url.take(120)} · ${it.message}") }.getOrNull()
+        }
+        if (files.isEmpty()) return 0
+        val w = db(ctx).writableDatabase
+        var total = 0
+        val batch = ArrayList<Programme>(500)
+        fun flush() {
+            if (batch.isEmpty()) return
+            w.beginTransaction()
+            try {
+                batch.forEach { pr ->
+                    w.insert("programmes", null, ContentValues().apply {
+                        put("tvg_id", pr.channelId); put("start", pr.startMs); put("stop", pr.stopMs)
+                        put("title", pr.title); put("descr", pr.description)
+                    })
+                }
+                w.setTransactionSuccessful()
+            } finally { w.endTransaction() }
+            batch.clear()
+        }
+        w.delete("programmes", null, null)
+        files.forEach { f ->
+            runCatching {
+                f.inputStream().buffered().let { raw -> ungzipIfNeeded(raw) }.use { input ->
+                    val parser = Xml.newPullParser().apply { setInput(input, null) }
+                    total += Xmltv.read(parser, wanted, from, to) { pr -> batch += pr; if (batch.size >= 500) flush() }
+                    flush()
                 }
             }
-            w.setTransactionSuccessful()
-        } finally {
-            w.endTransaction()
+            f.delete()
         }
         p.guideUpdatedAt = System.currentTimeMillis()
         return total
@@ -205,22 +217,9 @@ object Iptv {
         return cur to next
     }
 
-    /** Free-TV countries (from the list's README), cached for a day; the last good list is used when offline. */
-    fun countries(ctx: Context): List<FreeTv.Country> {
-        val f = java.io.File(ctx.cacheDir, "freetv-countries.txt")
-        fun cached() = if (f.exists()) f.readLines().filter { it.isNotBlank() }.map { FreeTv.countryFor(it) } else emptyList()
-        if (f.exists() && System.currentTimeMillis() - f.lastModified() < 86_400_000L) cached().takeIf { it.isNotEmpty() }?.let { return it }
-        val fresh = FreeTv.loadCountries { fetchText(it) }
-        if (fresh.isNotEmpty()) { runCatching { f.writeText(fresh.joinToString("\n") { it.slug }) }; return fresh }
-        return cached()
-    }
-
-    fun addFree(ctx: Context, slug: String): Source {
-        val c = FreeTv.countryFor(slug)
-        val s = Source("free-$slug", "free", "Free channels · ${c.name}", c.playlistUrl, country = slug)
-        val p = Prefs.of(ctx)
-        p.sources = p.sources.filterNot { it.id == s.id } + s
-        return s
+    /** 1.0.2 dropped the public Free-TV lists: sources added from them are removed, own playlists stay. */
+    fun dropFreeLists(ctx: Context) {
+        Prefs.of(ctx).sources.filter { it.kind == "free" }.forEach { removeSource(ctx, it.id) }
     }
 
     fun isYouTube(url: String) = Regex("(?i)(youtube\\.com|youtu\\.be)/").containsMatchIn(url)

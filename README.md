@@ -4,7 +4,7 @@ A lightweight home screen for Android TV, Google TV and projectors that makes th
 
 - **Inputs first.** HDMI and other inputs as big tiles, renamed the way you like (PlayStation, PC …). Apps like a remote play app can be pinned next to them.
 - **Apps tab (optional).** For the one or two apps your console or box can't run. Can be switched off for an inputs-only TV.
-- **TV channels.** IPTV with a channel list and program guide: free-to-air channels for your country from the [Free-TV list](https://github.com/Free-TV/IPTV), or your own M3U playlist and XMLTV guide.
+- **TV channels.** IPTV with a channel list and program guide from your own M3U playlist (a link or a file on USB) and XMLTV guide.
 - **Lightweight.** Setup turns off what isn't needed: Google TV's home screen, recommendations, ambient mode, Assistant, maker promotions. Apps are turned off, not deleted, and can all be turned back on.
 - **Projectors.** Finds the maker's own settings screens (focus, keystone, picture, sound) so they stay reachable from SimpleTV.
 - **Updates itself** from the releases on this page.
@@ -56,5 +56,4 @@ Project layout: `core/` shared logic (playlists, guide, what to turn off, setup 
 - [Kadb](https://github.com/flyfishxu/Kadb) (Apache 2.0): talks to the TV's debugging, on the TV and on the computer
 - [AndroidX Media3 / ExoPlayer](https://github.com/androidx/media) (Apache 2.0): TV channel playback
 - [Compose Multiplatform](https://github.com/JetBrains/compose-multiplatform) (Apache 2.0): desktop installer
-- [JmDNS](https://github.com/jmdns/jmdns) (Apache 2.0): finds TVs with wireless debugging
-- The [Free-TV/IPTV](https://github.com/Free-TV/IPTV) channel lists are loaded from their GitHub links at runtime and never copied into SimpleTV.
+- [JmDNS](https://github.com/jmdns/jmdns) (Apache 2.0): finds TVs and their names on the network

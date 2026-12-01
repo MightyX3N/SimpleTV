@@ -25,7 +25,6 @@ data class Inventory(
     val model: String = "",
     val sdk: Int = 0,
     val ownPackage: String = "",
-    val country: String = "",
     val packages: List<PackageEntry> = emptyList(),
     /** Exported activities of system apps that are not normal launcher entries. */
     val activities: List<ActivityEntry> = emptyList(),

@@ -30,29 +30,6 @@ https://example.com/dr2.m3u8
         assertEquals(3, p.guideUrls.size)
     }
 
-    @Test fun countriesFromReadme() {
-        val md = "[<img src=\"x/us.svg\">](lists/usa.md)\n[<img src=\"x/kr.svg\">](lists/korea.md)\n[x](lists/usa.md)\n[a](lists/hong_kong.md)"
-        val c = FreeTv.parseReadme(md)
-        assertEquals(listOf("hong_kong", "korea", "usa"), c.map { it.slug })
-        assertEquals("Hong Kong", c[0].name); assertEquals("USA", c[2].name)
-    }
-
-    @Test fun picksOnlyOwnCountryGuide() {
-        val urls = FreeTv.guidesForPlaylist(M3u.parse(danish))
-        assertEquals(listOf("https://epgshare01.online/epgshare01/epg_ripper_DK1.xml.gz"), urls)
-    }
-
-    @Test fun parsesCountriesFromGitHubListing() {
-        val json = """[{"name":"playlist_denmark.m3u8"},{"name":"playlist_bosnia_and_herzegovina.m3u8"},{"name":"README.md"}]"""
-        val c = FreeTv.parseCountries(json)
-        assertEquals(listOf("Bosnia and Herzegovina", "Denmark"), c.map { it.name })
-        assertEquals("https://raw.githubusercontent.com/Free-TV/IPTV/master/playlists/playlist_denmark.m3u8", c[1].playlistUrl)
-        assertEquals("denmark", FreeTv.slugForCountryName("Denmark"))
-        assertEquals("bosnia_and_herzegovina", FreeTv.slugForCountryName("Bosnia & Herzegovina"))
-        assertEquals("usa", FreeTv.slugForCountryName("United States"))
-        assertEquals("uk", FreeTv.slugForCountryName("United Kingdom"))
-    }
-
     @Test fun readsGuideStreamingAndFilters() {
         val xml = """<?xml version="1.0"?><tv>
 <channel id="DR1.dk"><display-name>DR1</display-name></channel>
@@ -150,7 +127,7 @@ https://example.com/dr2.m3u8
     }
 
     @Test fun configRoundTrip() {
-        val c = SetupConfig(preset = Preset.CUSTOM, turnOff = setOf("home"), channels = ChannelSetup(freeCountry = "denmark"))
+        val c = SetupConfig(preset = Preset.CUSTOM, turnOff = setOf("home"), channels = ChannelSetup(ownPlaylistUrl = "https://example.com/list.m3u"))
         assertEquals(c, SetupConfig.decode(c.encode()))
     }
 }
