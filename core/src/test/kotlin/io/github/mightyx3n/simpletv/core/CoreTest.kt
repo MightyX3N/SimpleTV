@@ -1,0 +1,133 @@
+package io.github.mightyx3n.simpletv.core
+
+import org.kxml2.io.KXmlParser
+import java.io.StringReader
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+class CoreTest {
+    private val danish = """
+#EXTM3U x-tvg-url="https://epgshare01.online/epgshare01/epg_ripper_AL1.xml.gz, https://epgshare01.online/epgshare01/epg_ripper_DK1.xml.gz, https://epgshare01.online/epgshare01/epg_ripper_DE1.xml.gz"
+#EXTINF:-1 tvg-name="DR1" tvg-logo="https://i.imgur.com/wEq8UnG.png" tvg-id="DR1.dk" tvg-chno="1" tvg-country="DK" group-title="Denmark",DR1 Ⓖ
+https://drlive01texthls.akamaized.net/hls/live/2014186/drlive01text/master.m3u8
+#EXTINF:-1 tvg-id="DR2.dk" tvg-chno="3" tvg-country="DK" group-title="Denmark",DR2, the second one
+#EXTVLCOPT:http-user-agent=Mozilla/5.0
+https://example.com/dr2.m3u8
+""".trimIndent()
+
+    @Test fun parsesFreeTvPlaylist() {
+        val p = M3u.parse(danish)
+        assertEquals(2, p.channels.size)
+        val dr1 = p.channels[0]
+        assertEquals("DR1", dr1.name)
+        assertTrue(dr1.geoBlocked)
+        assertEquals("DR1.dk", dr1.tvgId)
+        assertEquals(1, dr1.number)
+        assertEquals("DR2, the second one", p.channels[1].name)
+        assertEquals("Mozilla/5.0", p.channels[1].userAgent)
+        assertEquals(3, p.guideUrls.size)
+    }
+
+    @Test fun countriesFromReadme() {
+        val md = "[<img src=\"x/us.svg\">](lists/usa.md)\n[<img src=\"x/kr.svg\">](lists/korea.md)\n[x](lists/usa.md)\n[a](lists/hong_kong.md)"
+        val c = FreeTv.parseReadme(md)
+        assertEquals(listOf("hong_kong", "korea", "usa"), c.map { it.slug })
+        assertEquals("Hong Kong", c[0].name); assertEquals("USA", c[2].name)
+    }
+
+    @Test fun picksOnlyOwnCountryGuide() {
+        val urls = FreeTv.guidesForPlaylist(M3u.parse(danish))
+        assertEquals(listOf("https://epgshare01.online/epgshare01/epg_ripper_DK1.xml.gz"), urls)
+    }
+
+    @Test fun parsesCountriesFromGitHubListing() {
+        val json = """[{"name":"playlist_denmark.m3u8"},{"name":"playlist_bosnia_and_herzegovina.m3u8"},{"name":"README.md"}]"""
+        val c = FreeTv.parseCountries(json)
+        assertEquals(listOf("Bosnia and Herzegovina", "Denmark"), c.map { it.name })
+        assertEquals("https://raw.githubusercontent.com/Free-TV/IPTV/master/playlists/playlist_denmark.m3u8", c[1].playlistUrl)
+        assertEquals("denmark", FreeTv.slugForCountryName("Denmark"))
+        assertEquals("bosnia_and_herzegovina", FreeTv.slugForCountryName("Bosnia & Herzegovina"))
+        assertEquals("usa", FreeTv.slugForCountryName("United States"))
+        assertEquals("uk", FreeTv.slugForCountryName("United Kingdom"))
+    }
+
+    @Test fun readsGuideStreamingAndFilters() {
+        val xml = """<?xml version="1.0"?><tv>
+<channel id="DR1.dk"><display-name>DR1</display-name></channel>
+<programme start="20261201190000 +0100" stop="20261201193000 +0100" channel="DR1.dk"><title lang="da">TV Avisen</title><desc>Nyheder</desc></programme>
+<programme start="20261201193000 +0100" stop="20261201200000 +0100" channel="OTHER"><title>Skip</title></programme>
+<programme start="20261101190000 +0100" stop="20261101193000 +0100" channel="DR1.dk"><title>Old</title></programme>
+</tv>"""
+        val parser = KXmlParser().apply { setInput(StringReader(xml)) }
+        val out = ArrayList<Programme>()
+        val from = Xmltv.parseTime("20261201000000 +0000")!!
+        val kept = Xmltv.read(parser, setOf("DR1.dk"), from, from + 7 * 86_400_000L) { out += it }
+        assertEquals(1, kept)
+        assertEquals("TV Avisen", out[0].title)
+        assertEquals("Nyheder", out[0].description)
+        assertEquals(Xmltv.parseTime("20261201180000 +0000"), out[0].startMs)
+    }
+
+    private val inv = Inventory(
+        manufacturer = "Xiaomi", ownPackage = "io.github.mightyx3n.simpletv", sdk = 34,
+        packages = listOf(
+            PackageEntry("com.google.android.apps.tv.launcherx", system = true, home = true),
+            PackageEntry("com.android.tv.provision", system = true, home = true),
+            PackageEntry("com.android.managedprovisioning", system = true, home = true),
+            PackageEntry("com.google.android.apps.tv.dreamx", system = true),
+            PackageEntry("com.google.android.katniss", system = true),
+            PackageEntry("com.android.vending", system = true, launchable = true),
+            PackageEntry("com.netflix.ninja", label = "Netflix", system = true, launchable = true),
+            PackageEntry("com.mitv.appstore", label = "Mi Store", system = true, launchable = true),
+            PackageEntry("com.xiaomi.projector.keystone", label = "Keystone", system = true),
+            PackageEntry("com.xiaomi.tvinput", system = true, tvInput = true),
+            PackageEntry("com.android.tv.settings", system = true, launchable = true),
+            PackageEntry("io.github.mightyx3n.simpletv", home = true, launchable = true),
+        ),
+        activities = listOf(
+            ActivityEntry("com.xiaomi.projector.keystone", "com.xiaomi.projector.keystone.KeystoneActivity", "Focus & keystone"),
+            ActivityEntry("com.xiaomi.projector.keystone", "com.xiaomi.projector.keystone.SettingsMainActivity", ""),
+            ActivityEntry("com.android.settings", "com.android.settings.AccessibilityColorCorrectionActivity", "Accessibility color correction"),
+            ActivityEntry("com.android.systemui", "com.android.systemui.MediaProjectionPermissionActivity", "Media projection permission"),
+        ),
+    )
+
+    @Test fun findsMakerScreens() {
+        val s = Debloat.findMakerScreens(inv)
+        assertEquals(2, s.size)
+        assertTrue(s[0].recognised); assertEquals("projector", s[0].kind)
+        assertFalse(s[1].recognised); assertEquals("Unknown Xiaomi screen", s[1].title)
+    }
+
+    @Test fun lightPlanKeepsStoreStreamingAndProtected() {
+        val screens = Debloat.findMakerScreens(inv)
+        val plan = Debloat.plan(inv, SetupConfig(preset = Preset.LIGHT), screens, "io.github.mightyx3n.simpletv/.home.HomeActivity")
+        val names = plan.disable.map { it.name }.toSet()
+        assertTrue("com.google.android.apps.tv.launcherx" in names)
+        assertTrue("com.google.android.apps.tv.dreamx" in names)
+        assertTrue("com.mitv.appstore" in names)
+        assertFalse("com.android.vending" in names)
+        assertFalse("com.netflix.ninja" in names)
+        assertFalse("com.xiaomi.projector.keystone" in names)
+        assertFalse("com.xiaomi.tvinput" in names)
+        assertFalse("io.github.mightyx3n.simpletv" in names)
+        assertFalse("com.android.tv.settings" in names)
+        assertFalse("com.android.tv.provision" in names) // setup apps have a home screen but aren't launchers
+        assertFalse("com.android.managedprovisioning" in names)
+        assertEquals("cmd package set-home-activity io.github.mightyx3n.simpletv/.home.HomeActivity", plan.commands.first())
+    }
+
+    @Test fun bareMinimumAddsStoreAndStreaming() {
+        val plan = Debloat.plan(inv, SetupConfig(preset = Preset.BARE_MINIMUM), Debloat.findMakerScreens(inv), "x/.y")
+        val names = plan.disable.map { it.name }.toSet()
+        assertTrue("com.android.vending" in names)
+        assertTrue("com.netflix.ninja" in names)
+    }
+
+    @Test fun configRoundTrip() {
+        val c = SetupConfig(preset = Preset.CUSTOM, turnOff = setOf("home"), channels = ChannelSetup(freeCountry = "denmark"))
+        assertEquals(c, SetupConfig.decode(c.encode()))
+    }
+}

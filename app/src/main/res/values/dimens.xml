@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Mockups are drawn at 1920x1080 = 960x540dp, so mockup px / 2 = dp. -->
+    <!-- Safe area: about 5% in from every edge, for TVs with overscan. -->
+    <dimen name="safe_h">48dp</dimen>
+    <dimen name="safe_v">40dp</dimen>
+    <dimen name="tile_w">145dp</dimen>
+    <dimen name="tile_h">150dp</dimen>
+</resources>

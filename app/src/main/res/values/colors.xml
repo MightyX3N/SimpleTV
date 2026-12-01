@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg">#0D0E10</color>
+    <color name="surface">#1B1D22</color>
+    <color name="surface_hi">#23262C</color>
+    <color name="surface_lo">#15171B</color>
+    <color name="line">#2C3038</color>
+    <color name="text">#E8EAEE</color>
+    <color name="text_muted">#A3A9B3</color>
+    <color name="text_dim">#8F95A0</color>
+    <color name="text_off">#8A909A</color>
+    <color name="focus_bg">#F4F5F7</color>
+    <color name="focus_text">#111317</color>
+    <color name="focus_sub">#3D434D</color>
+    <color name="focus_ring">#33FFFFFF</color>
+    <color name="green">#3CCF7A</color>
+    <color name="green_dark">#1C8A4A</color>
+    <color name="amber">#F0B35A</color>
+    <color name="blue">#4DA3FF</color>
+    <color name="scrim">#F00D0E10</color>
+    <color name="picture_placeholder">#3A3F47</color>
+</resources>
