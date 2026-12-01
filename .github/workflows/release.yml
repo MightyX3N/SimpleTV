@@ -64,6 +64,7 @@ jobs:
     name: Desktop installer (${{ matrix.name }})
     needs: android
     strategy:
+      fail-fast: false # one platform failing (or no macOS machine free) mustn't stop the others
       matrix:
         include:
           - { os: windows-latest, name: Windows }
@@ -96,6 +97,8 @@ jobs:
   release:
     name: Publish release
     needs: [android, desktop]
+    # Publish whatever got built: the APK is required, any installer that failed can be added by re-running it
+    if: ${{ always() && needs.android.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -106,6 +109,11 @@ jobs:
           V: ${{ needs.android.outputs.version }}
         shell: bash
         run: |
+          if gh release view "v$V" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            # Re-run of a job that failed before (e.g. macOS): add its files to the existing release
+            gh release upload "v$V" out/* --repo "$GITHUB_REPOSITORY" --clobber
+            exit 0
+          fi
           pre=""; [[ "$V" == *-* ]] && pre="--prerelease"
           gh release create "v$V" out/* --repo "$GITHUB_REPOSITORY" --title "SimpleTV $V" $pre --target "$GITHUB_SHA" \
             --notes "Install on the TV with the installer for your computer (unzip and run it), or put SimpleTV-$V.apk on the TV and open it to set up there. Already installed: SimpleTV updates itself from Settings › Updates."
