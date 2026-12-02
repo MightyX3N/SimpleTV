@@ -51,6 +51,8 @@ https://example.com/dr2.m3u8
         manufacturer = "Xiaomi", ownPackage = "io.github.mightyx3n.simpletv", sdk = 34,
         packages = listOf(
             PackageEntry("com.google.android.apps.tv.launcherx", system = true, home = true),
+            PackageEntry("com.google.android.tungsten.setupwraith", system = true, home = true),
+            PackageEntry("io.github.mightyx3n.korie", home = true, launchable = true),
             PackageEntry("com.android.tv.provision", system = true, home = true),
             PackageEntry("com.android.managedprovisioning", system = true, home = true),
             PackageEntry("com.google.android.apps.tv.dreamx", system = true),
@@ -117,6 +119,30 @@ https://example.com/dr2.m3u8
         assertTrue("com.google.android.apps.tv.launcherx" in Debloat.offAfter(redo, plan, emptyList()))
         // Setup never changes the USB-files permission: changing it stops SimpleTV mid-setup
         assertFalse(plan.commands.any { "MANAGE_EXTERNAL_STORAGE" in it })
+    }
+
+    @Test fun googleTvHomeGoesOffWithItsSetupAppFirstLikeKorie() {
+        val home = "io.github.mightyx3n.simpletv/.home.HomeActivity"
+        val plan = Debloat.plan(inv, SetupConfig(preset = Preset.LIGHT), Debloat.findMakerScreens(inv), home)
+        val off = plan.commands.filter { it.startsWith("pm disable-user") }.map { it.substringAfterLast(' ') }
+        // Google TV's setup app goes off before Google TV Home, or it keeps turning Home back on (the projector's loop)
+        assertEquals(listOf("com.google.android.tungsten.setupwraith", "com.google.android.apps.tv.launcherx"), off.take(2))
+        // Another launcher the person installed is left alone
+        assertFalse("io.github.mightyx3n.korie" in off)
+        // Set as Home again after, and Home is checked: the TV's own come back on if SimpleTV still isn't Home
+        val check = plan.commands.last { "resolve-activity" in it }
+        assertTrue(check.indexOf("launcherx") < check.indexOf("setupwraith"))
+        assertTrue(Debloat.HOME_RESTORED in check)
+        assertTrue(plan.commands.indexOf(check) > plan.commands.indexOfLast { it == "pm disable-user --user 0 com.google.android.apps.tv.launcherx" })
+        // If Home was handed back, those two aren't counted as off
+        val restored = Debloat.offAfter(inv, plan, off, homeRestored = true)
+        assertFalse("com.google.android.apps.tv.launcherx" in restored); assertFalse("com.google.android.tungsten.setupwraith" in restored)
+        // Undo: Google TV Home back on before its setup app
+        val undo = Debloat.undoCommands(listOf("com.google.android.tungsten.setupwraith", "com.google.android.katniss", "com.google.android.apps.tv.launcherx"))
+        assertTrue(undo.indexOf("pm enable com.google.android.apps.tv.launcherx") < undo.indexOf("pm enable com.google.android.tungsten.setupwraith"))
+        // The install permission (which stops SimpleTV when changed) is only in the late list
+        assertFalse(plan.commands.any { "REQUEST_INSTALL_PACKAGES" in it })
+        assertTrue(plan.late.single().contains("|| appops set io.github.mightyx3n.simpletv REQUEST_INSTALL_PACKAGES allow"))
     }
 
     @Test fun nothingPresetTurnsEverythingBackOn() {

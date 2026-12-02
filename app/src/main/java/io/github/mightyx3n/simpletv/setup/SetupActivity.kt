@@ -137,7 +137,7 @@ class SetupActivity : Activity() {
 
     private fun setButtons(vararg b: Pair<String, () -> Unit>, focusLast: Boolean = true) {
         buttons.removeAllViews()
-        b.forEach { (t, f) -> buttons.addView(pill(t) { f() }, LinearLayout.LayoutParams(-2, dp(36))) }
+        b.forEach { (t, f) -> buttons.addView(pill(t) { f() }.apply { id = View.generateViewId() }, LinearLayout.LayoutParams(-2, dp(36))) }
         if (focusLast) buttons.getChildAt(buttons.childCount - 1)?.requestFocus()
     }
 
@@ -367,6 +367,10 @@ class SetupActivity : Activity() {
         }
         cols.addView(leftCol, lp(0, -2, 1f)); cols.addView(rightCol, lp(0, -2, 1f))
         content.addView(cols, lp())
+        // The "always kept" cards below the right column can't be focused, so Down from the last row of either column
+        // would find nothing: both lead to "Turn off & finish" (standard next-focus ids, no key handling)
+        val finishId = buttons.getChildAt(buttons.childCount - 1)?.id ?: View.NO_ID
+        listOf(leftCol, rightCol).forEach { col -> (0 until col.childCount).map { col.getChildAt(it) }.lastOrNull { it.isFocusable }?.nextFocusDownId = finishId }
         // After picking a preset, focus stays on it; otherwise the first row
         (presetToFocus ?: rowToFocus ?: first)?.requestFocus()
         focusPreset = null; presetToFocus = null; focusRow = null; rowToFocus = null
@@ -398,6 +402,8 @@ class SetupActivity : Activity() {
             fun say(s: String, p: Int) = runOnUiThread { lines.addView(text(s, 12f)); bar.progress = p }
             val inv = inventory ?: InventoryCollector.collect(this)
             var disabled = emptyList<String>()
+            var homeRestored = false
+            var late = emptyList<String>()
             // Choices are saved first, so channels and settings are kept even if turning apps off is interrupted
             SetupApply.saveChoices(this, finalCfg, screens)
             ProblemLog.add("Setup started on ${InventoryCollector.deviceName()} (Android ${android.os.Build.VERSION.RELEASE}) · ${finalCfg.categoriesToTurnOff().sorted()}")
@@ -426,7 +432,10 @@ class SetupActivity : Activity() {
                     val ok = res.filter { it.second == 0 && !it.third.contains("Exception") }.map { it.first }
                     val newlyOff = ok.filter { it.startsWith("pm disable-user") }.map { it.substringAfterLast(' ') }
                     val backOn = ok.filter { it.startsWith("pm enable ") }.map { it.substringAfterLast(' ') }
-                    disabled = (Debloat.offAfter(inv, plan, newlyOff) + inv.turnedOff.filter { it in plan.enable && it !in backOn }).distinct()
+                    homeRestored = res.any { it.third.contains(Debloat.HOME_RESTORED) }
+                    if (homeRestored) ProblemLog.add("Home still didn't open SimpleTV after turning the TV's own home apps off, so they were turned back on")
+                    disabled = (Debloat.offAfter(inv, plan, newlyOff, homeRestored) + inv.turnedOff.filter { it in plan.enable && it !in backOn }).distinct()
+                    late = plan.late
                     say(when {
                         newlyOff.isEmpty() && backOn.isEmpty() -> "✓ No changes · ${disabled.size} apps off"
                         else -> "✓ ${disabled.size} apps off" + (if (newlyOff.isNotEmpty()) " · ${newlyOff.size} turned off now" else "") +
@@ -435,9 +444,11 @@ class SetupActivity : Activity() {
                 }
             } else disabled = inv.turnedOff
             SetupApply.finish(this, disabled)
+            // Last, once everything is saved: Android stops SimpleTV when this permission changes
+            if (late.isNotEmpty()) thread { Thread.sleep(4000); SelfAdb.use(this) { k -> SelfAdb.run(k, late) } }
             say(if (shown.isEmpty()) "✓ No maker settings screens to add on this TV" else "✓ ${shown.size} ${Debloat.makerName(inv.manufacturer)} settings screens added to SimpleTV's Settings", 60)
             say(if (channelChoice == 1 && ownUrl.isNotBlank()) "✓ Your playlist added · guide loading in the background" else "✓ No TV channels", 80)
-            if (!withoutAccess) say("✓ SimpleTV is the home app", 90)
+            if (!withoutAccess) say(if (homeRestored) "Home kept on the TV's own home screen: this TV didn't accept SimpleTV as Home" else "✓ SimpleTV is the home app", 90)
             val before = prefs.bootMsBeforeSetup
             say("✓ Start-up time measured: " + (if (before > 0) "%.0f s before".format(before / 1000.0) else "not measured yet") + " → shown after the next restart", 100)
             runOnUiThread {

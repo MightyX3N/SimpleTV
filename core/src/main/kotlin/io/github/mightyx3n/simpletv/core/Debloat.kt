@@ -63,6 +63,21 @@ data class MakerScreen(
 }
 
 object Debloat {
+    /**
+     * The TV's own home apps, in the order they are turned off (same list and order as Korie's setup):
+     * Google TV's setup app first, because it turns Google TV Home straight back on when Home alone is off
+     * and then keeps re-opening its recovery screen; then Google TV Home and Android TV Home.
+     * Turned back on in the reverse order.
+     */
+    val stockHome = listOf(
+        "com.google.android.tungsten.setupwraith",
+        "com.google.android.apps.tv.launcherx",
+        "com.google.android.tvlauncher",
+        "com.google.android.leanbacklauncher",
+    )
+    /** Printed by the home check when SimpleTV didn't become Home and the TV's own home apps were turned back on. */
+    const val HOME_RESTORED = "SIMPLETV_HOME_RESTORED"
+
     val categories = listOf(
         Category("home", "Android TV / Google TV home", "SimpleTV takes its place"),
         Category("recommendations", "Recommendations & Play Next rows", "Suggested shows, sponsored content"),
@@ -77,7 +92,7 @@ object Debloat {
     val bareMinimumCategories = lightCategories + setOf("playstore", "streaming")
 
     private val known = mapOf(
-        "home" to listOf("com.google.android.apps.tv.launcherx", "com.google.android.tvlauncher", "com.google.android.leanbacklauncher"),
+        "home" to stockHome,
         "recommendations" to listOf("com.google.android.tvrecommendations", "com.google.android.leanbacklauncher.recommendations", "com.google.android.apps.tv.launcherx.recommendations"),
         "ambient" to listOf("com.google.android.apps.tv.dreamx", "com.google.android.backdrop"),
         "assistant" to listOf("com.google.android.katniss", "com.google.android.googlequicksearchbox", "com.google.android.apps.googleassistant"),
@@ -91,7 +106,7 @@ object Debloat {
         "com.google.android.gms", "com.google.android.gsf", "com.google.android.webview", "com.android.webview",
         "com.google.android.packageinstaller", "com.android.packageinstaller", "com.google.android.permissioncontroller",
         "com.android.permissioncontroller", "com.google.android.tv.remote.service", "com.android.bluetooth",
-        "com.google.android.tungsten.setupwraith", "com.android.tv", "com.google.android.tv", "com.android.providers.tv",
+        "com.android.tv", "com.google.android.tv", "com.android.providers.tv",
         "com.google.android.leanback.ime", "com.android.inputdevices", "com.android.externalstorage", "com.android.keychain",
         "com.google.android.ext.services", "com.android.networkstack", "com.google.android.networkstack",
         "com.android.wifi.resources", "com.google.android.tv.frameworkpackagestubs", "com.android.tv.frameworkpackagestubs",
@@ -131,7 +146,7 @@ object Debloat {
 
     fun isProtected(p: PackageEntry, inv: Inventory, keptScreens: Set<String>): Boolean =
         p.name == inv.ownPackage || p.name in protectedExact || protectedPrefixes.any { p.name.startsWith(it) } ||
-            setupWords.containsMatchIn(p.name) ||
+            (setupWords.containsMatchIn(p.name) && p.name !in stockHome) ||
             p.tvInput || p.keyboard || p.name in keptScreens
 
     /** Packages in a category on this TV: those that are on, plus those an earlier SimpleTV setup turned off. */
@@ -142,8 +157,8 @@ object Debloat {
         val byName = present.associateBy { it.name }
         val knownAll = known.values.flatten().toSet()
         return when (categoryId) {
-            "home" -> (known.getValue("home").mapNotNull { byName[it] } +
-                present.filter { it.home && it.name != inv.ownPackage && it.name !in knownAll }).distinctBy { it.name }
+            // Only the TV's own home apps: other launchers the person installed (Korie and the like) are left alone
+            "home" -> stockHome.mapNotNull { byName[it] }
             "maker" -> present.filter { p ->
                 isMaker(p.name, inv) && !p.home && !keepWords.containsMatchIn(p.name + " " + p.label) &&
                     (p.launchable || promoWords.containsMatchIn(p.name + " " + p.label))
@@ -187,7 +202,7 @@ object Debloat {
         .lowercase().replaceFirstChar(Char::uppercaseChar)
 
     /** [disable]: apps to turn off. [enable]: apps an earlier setup turned off that are no longer chosen. */
-    data class Plan(val disable: List<PackageEntry>, val commands: List<String>, val enable: List<String> = emptyList())
+    data class Plan(val disable: List<PackageEntry>, val commands: List<String>, val enable: List<String> = emptyList(), val late: List<String> = emptyList())
 
     /** Everything setup will do over ADB, as shell commands. Same plan on the TV and in the desktop installer. */
     fun plan(inv: Inventory, cfg: SetupConfig, screens: List<MakerScreen>, homeComponent: String): Plan {
@@ -197,15 +212,26 @@ object Debloat {
         val kept = screens.map { it.pkg }.toSet()
         inv.packages.filter { it.name in cfg.extraPackages && (it.enabled || it.name in inv.turnedOff) && !isProtected(it, inv, kept) }.forEach { pkgs[it.name] = it }
         val enabledNow = inv.packages.filter { it.enabled }.map { it.name }.toSet()
-        val reEnable = inv.turnedOff.filter { it !in pkgs }
+        // Turned back on in reverse stockHome order: Google TV Home before its setup app
+        val reEnable = inv.turnedOff.filter { it !in pkgs }.sortedBy { stockHome.indexOf(it).let { i -> if (i < 0) -1 else -i } }
         val own = inv.ownPackage
         val cmds = ArrayList<String>()
         cmds += "cmd package set-home-activity $homeComponent"
         reEnable.forEach { cmds += "pm enable $it" }
-        // Only apps that are on right now need turning off; the rest are already off from an earlier setup
-        pkgs.keys.filter { it in enabledNow }.forEach { cmds += "pm disable-user --user 0 $it" }
+        // Only apps that are on right now need turning off; the TV's own home apps go first, in stockHome order
+        val toOff = pkgs.keys.filter { it in enabledNow }.sortedBy { stockHome.indexOf(it).let { i -> if (i < 0) Int.MAX_VALUE else i } }
+        toOff.forEach { cmds += "pm disable-user --user 0 $it" }
+        val homeOff = stockHome.filter { it in pkgs }
+        if (homeOff.isNotEmpty()) {
+            val list = homeOff.joinToString(" ")
+            // Something can turn one straight back on: check twice more after a moment, like Korie does
+            cmds += "for i in 1 2; do sleep 2; for p in $list; do pm list packages -e --user 0 | grep -qx \"package:\$p\" && pm disable-user --user 0 \$p; done; done; true"
+            cmds += "cmd package set-home-activity $homeComponent"
+            // Never leave the TV without a home screen: if Home still doesn't open SimpleTV, turn the TV's own back on
+            cmds += "cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME | tail -n 1 | grep -q \"^$homeComponent\\$\" || " +
+                "{ for p in ${homeOff.reversed().joinToString(" ")}; do pm enable \$p; done; echo $HOME_RESTORED; }"
+        }
         cmds += "appops set $own GET_USAGE_STATS allow"
-        cmds += "appops set $own REQUEST_INSTALL_PACKAGES allow"
         // Not MANAGE_EXTERNAL_STORAGE here: changing it stops SimpleTV (it's granted when "From USB" is used)
         cmds += "pm grant $own android.permission.WRITE_SECURE_SETTINGS"
         if ("ambient" in cats) {
@@ -216,12 +242,17 @@ object Debloat {
             cmds += "if [ \"$(settings get secure screensaver_components)\" = \"$own/.BlackScreenDream\" ]; then " +
                 "settings delete secure screensaver_components; settings delete secure screensaver_default_component; fi"
         }
-        return Plan(pkgs.values.toList(), cmds, reEnable)
+        // Changing this permission makes Android stop SimpleTV, so it runs last (after setup is saved), and only when needed
+        val late = listOf("appops get $own REQUEST_INSTALL_PACKAGES | grep -q ': allow' || appops set $own REQUEST_INSTALL_PACKAGES allow")
+        return Plan(pkgs.values.toList(), cmds, reEnable, late)
     }
 
     /** What is off after running [plan]: earlier ones still chosen plus newly turned off (successful commands only). */
-    fun offAfter(inv: Inventory, plan: Plan, newlyOff: Collection<String>): List<String> =
+    fun offAfter(inv: Inventory, plan: Plan, newlyOff: Collection<String>, homeRestored: Boolean = false): List<String> =
         (inv.turnedOff.filter { it in plan.disable.map { p -> p.name } } + newlyOff).distinct()
+            .filterNot { homeRestored && it in stockHome }
 
-    fun undoCommands(disabled: Collection<String>): List<String> = disabled.map { "pm enable $it" }
+    /** Turns apps back on; the TV's own home apps in reverse stockHome order (Google TV Home before its setup app). */
+    fun undoCommands(disabled: Collection<String>): List<String> =
+        disabled.sortedBy { stockHome.indexOf(it).let { i -> if (i < 0) -1 else -i } }.map { "pm enable $it" }
 }

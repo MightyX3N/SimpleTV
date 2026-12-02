@@ -387,21 +387,25 @@ private suspend fun installAll() {
                 say("✓ SimpleTV ${tv.app?.version ?: ""} installed · settings kept", 0.15f)
                 val plan = Debloat.plan(inv, cfg.copy(preset = Preset.CUSTOM, turnOff = cfg.categoriesToTurnOff()), tv.screens, HOME)
                 val newlyOff = ArrayList<String>(); val backOn = ArrayList<String>()
+                var homeRestored = false
                 plan.commands.forEachIndexed { i, cmd ->
                     val (code, out) = tv.shCode(cmd)
+                    if (out.contains(Debloat.HOME_RESTORED)) homeRestored = true
                     val ok = code == 0 && !out.contains("Exception")
                     if (ok && cmd.startsWith("pm disable-user")) newlyOff += cmd.substringAfterLast(' ')
                     if (ok && cmd.startsWith("pm enable ")) backOn += cmd.substringAfterLast(' ')
                     tv.progress = 0.15f + 0.6f * (i + 1) / plan.commands.size
                 }
-                val disabled = (Debloat.offAfter(inv, plan, newlyOff) + inv.turnedOff.filter { it in plan.enable && it !in backOn }).distinct()
+                val disabled = (Debloat.offAfter(inv, plan, newlyOff, homeRestored) + inv.turnedOff.filter { it in plan.enable && it !in backOn }).distinct()
                 say(if (newlyOff.isEmpty() && backOn.isEmpty()) "✓ No changes · ${disabled.size} apps off"
                     else "✓ ${disabled.size} apps off" + (if (newlyOff.isNotEmpty()) " · ${newlyOff.size} turned off now" else "") +
                         (if (backOn.isNotEmpty()) " · ${backOn.size} turned back on" else ""), 0.75f)
                 say(if (tv.screens.isEmpty()) "✓ No maker settings screens to add on this TV" else "✓ ${tv.shown.size} maker settings screens added", 0.8f)
                 say(if (cfg.channels.ownPlaylistUrl.isNotBlank()) "✓ Your playlist added" else "✓ No TV channels", 0.85f)
+                // Before SimpleTV opens: Android stops SimpleTV when this permission changes
+                plan.late.forEach { tv.sh(it) }
                 tv.sh("am start -n $PKG/.setup.ApplyActivity --es config ${cfg.encode()} --es disabled ${disabled.joinToString(",").ifEmpty { "none" }}")
-                say("✓ SimpleTV is the home app", 1f)
+                say(if (homeRestored) "Home kept on the TV's own home screen: this TV didn't accept SimpleTV as Home" else "✓ SimpleTV is the home app", 1f)
                 tv.refreshApp()
                 tv.done = true
             }
