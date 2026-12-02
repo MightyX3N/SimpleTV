@@ -100,6 +100,9 @@ class HomeActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        if (homePressedHere) { homePressedHere = false; onScreen = true; return }
+        onScreen = true
+        io.github.mightyx3n.simpletv.iptv.Iptv.onPlaylistsUpdated = { runOnUiThread { if (onScreen) reload() } }
         reload()
         if (firstResume) {
             firstResume = false
@@ -122,25 +125,41 @@ class HomeActivity : Activity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        // Pressing Home while on the home screen: back to the Inputs row.
+        // Home pressed while the home screen is already showing: nothing to do, focus stays where it is
+        if (onScreen) { homePressedHere = true; return }
         show(false); focusFirst()
     }
 
     @Deprecated("Home screen: Back has nowhere to go")
     override fun onBackPressed() {
+        if (movingPkg != null) { dropMove(); return }
         if (showingApps) { show(false); focusFirst() }
     }
 
+    /** What the rows were last built from: a row is only rebuilt when something on it changed (no flicker, no wasted work). */
+    private var builtFrom: List<String>? = null
+
     private fun reload() {
-        inputs = HomeItems.inputs(this).filter { it.key !in prefs.hiddenInputs }
-        apps = HomeItems.apps(this).filter { prefs.placement(it.pkg) == Placement.APPS }
+        val newInputs = HomeItems.inputs(this).filter { it.key !in prefs.hiddenInputs }
+        val newApps = HomeItems.apps(this).filter { prefs.placement(it.pkg) == Placement.APPS }
         tabApps.visibility = if (prefs.showAppsTab) View.VISIBLE else View.GONE
         if (!prefs.showAppsTab && showingApps) show(false)
         findViewById<Button>(R.id.focusBtn).visibility = if (prefs.projectorScreens().isNotEmpty()) View.VISIBLE else View.GONE
-        inputsRow.adapter = InputsAdapter()
-        appsGrid.adapter = AppsAdapter()
-        show(showingApps)
+        val signature = newInputs.map { it.key + "|" + HomeItems.name(this, it) + "|" + HomeItems.iconKey(this, it) + "|" + (it as? InputItem.Channels)?.let { c -> "${c.count}${c.loading}" } + "|" + ((it as? InputItem.Tv)?.let { t -> if (t.tuner) null else HomeItems.signal(this, t.key) }) } +
+            listOf("--") + newApps.map { it.pkg + "|" + it.label }
+        if (signature != builtFrom) {
+            inputs = newInputs; apps = newApps; builtFrom = signature
+            inputsRow.adapter = InputsAdapter()
+            appsGrid.adapter = AppsAdapter()
+            show(showingApps)
+        }
     }
+
+    /** True while the home screen is on screen; pressing Home then changes nothing (it used to rebuild and flicker). */
+    private var onScreen = false
+    private var homePressedHere = false
+
+    override fun onStop() { super.onStop(); onScreen = false; io.github.mightyx3n.simpletv.iptv.Iptv.onPlaylistsUpdated = null }
 
     private fun show(appsPage: Boolean) {
         showingApps = appsPage && prefs.showAppsTab
@@ -158,7 +177,8 @@ class HomeActivity : Activity() {
     }
 
     private fun updateHints(position: Int) {
-        hints.text = if (showingApps) "Arrows · choose     OK · open     Menu · hide app"
+        hints.text = if (movingPkg != null) "Moving · arrows move the app     OK · put it here"
+        else if (showingApps) "Arrows · choose     OK · open     Hold OK · move or hide"
         else {
             val count = if (inputs.size > 1) " (${position + 1} of ${inputs.size})" else ""
             "Left / Right · choose$count     OK · watch" + if (!prefs.setupDone) "     Setup isn't finished · Settings › About" else ""
@@ -189,6 +209,9 @@ class HomeActivity : Activity() {
         }
     }
 
+    // A key press on the home screen means the person is choosing now: stop pulling them back home after a CEC switch
+    override fun onUserInteraction() { super.onUserInteraction(); io.github.mightyx3n.simpletv.CecWatcher.stop() }
+
     private fun launch(item: InputItem) {
         val i = HomeItems.launchIntent(this, item)
         if (i == null) { Toast.makeText(this, "Can't open ${HomeItems.name(this, item)}", Toast.LENGTH_SHORT).show(); return }
@@ -201,7 +224,7 @@ class HomeActivity : Activity() {
     private fun openProjectorScreen() {
         val s = prefs.projectorScreens().firstOrNull() ?: return
         runCatching {
-            startActivity(Intent().setComponent(ComponentName(s.pkg, s.cls)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            startActivity(io.github.mightyx3n.simpletv.data.ScreenIntents.intent(this, s.pkg, s.cls))
         }.onFailure { startActivity(Intent(android.provider.Settings.ACTION_SETTINGS)) }
     }
 
@@ -268,7 +291,7 @@ class HomeActivity : Activity() {
                     status.addView(context.text(if (last) "Last used" else "Pinned to inputs", 11f, followsParent = true, colorList = R.color.text_secondary_sel))
                 }
                 is InputItem.Channels -> status.addView(
-                    context.text(if (item.count > 0) "IPTV · ${item.count} channels" else "IPTV · loading…", 11f, followsParent = true, colorList = R.color.text_secondary_sel),
+                    context.text(if (item.count > 0) "IPTV · ${item.count} channels" else if (item.loading) "IPTV · loading…" else "IPTV · no channels", 11f, followsParent = true, colorList = R.color.text_secondary_sel),
                 )
             }
             background = ContextCompat.getDrawable(context, if (dim) R.drawable.bg_tile_dim else R.drawable.bg_tile)
@@ -309,8 +332,20 @@ class HomeActivity : Activity() {
             val app = apps[position]
             val v = holder.itemView
             v.findViewById<ImageView>(android.R.id.icon).setImageDrawable(HomeItems.appIcon(this@HomeActivity, app.pkg) ?: app.icon)
-            v.findViewById<TextView>(android.R.id.text1).text = app.label
-            v.setOnClickListener { runCatching { startActivity(app.launch) } }
+            v.findViewById<TextView>(android.R.id.text1).text = if (app.pkg == movingPkg) "‹ ${app.label} ›" else app.label
+            v.isActivated = app.pkg == movingPkg
+            v.setOnClickListener { if (movingPkg != null) dropMove() else runCatching { startActivity(app.launch) } }
+            // Move mode: Android's normal focus moves to a neighbour, and the app being moved takes that place
+            v.setOnFocusChangeListener { _, has ->
+                val moving = movingPkg ?: return@setOnFocusChangeListener
+                if (!has || app.pkg == moving) return@setOnFocusChangeListener
+                val from = apps.indexOfFirst { it.pkg == moving }; val to = holder.bindingAdapterPosition
+                if (from < 0 || to < 0) return@setOnFocusChangeListener
+                apps = apps.toMutableList().apply { add(to, removeAt(from)) }
+                appsGrid.adapter?.notifyItemMoved(from, to)
+                appsGrid.adapter?.notifyItemChanged(to); appsGrid.adapter?.notifyItemChanged(from)
+                focusItem(appsGrid, to, tries = 10)
+            }
             v.setOnLongClickListener { appOptions(app); true }
             v.setOnKeyListener { _, code, e ->
                 if (code == KeyEvent.KEYCODE_MENU && e.action == KeyEvent.ACTION_UP) { appOptions(app); true } else false
@@ -319,22 +354,40 @@ class HomeActivity : Activity() {
     }
 
     private fun appOptions(app: AppEntry) {
-        val all = HomeItems.apps(this).map { it.pkg }
-        val choices = arrayOf("Show in Apps tab", "Show in Inputs", "Hide", "Move earlier", "Move later")
+        val choices = arrayOf("Move", "Show in Inputs", "Hide")
         AlertDialog.Builder(this).setTitle(app.label).setItems(choices) { _, which ->
             when (which) {
-                0 -> prefs.setPlacement(app.pkg, Placement.APPS)
-                1 -> prefs.setPlacement(app.pkg, Placement.INPUTS)
-                2 -> prefs.setPlacement(app.pkg, Placement.HIDDEN)
-                3, 4 -> {
-                    val order = (prefs.appOrder.filter { it in all } + all.filter { it !in prefs.appOrder }).toMutableList()
-                    val i = order.indexOf(app.pkg)
-                    val j = if (which == 3) i - 1 else i + 1
-                    if (i >= 0 && j in order.indices) { order[i] = order[j]; order[j] = app.pkg; prefs.appOrder = order }
-                }
+                0 -> startMove(app.pkg)
+                1 -> { prefs.setPlacement(app.pkg, Placement.INPUTS); reload() }
+                2 -> { prefs.setPlacement(app.pkg, Placement.HIDDEN); reload() }
             }
-            reload()
         }.show()
+    }
+
+    /** The app being moved, or null. */
+    private var movingPkg: String? = null
+
+    private var locked: List<View> = emptyList()
+
+    private fun startMove(pkg: String) {
+        movingPkg = pkg
+        locked = io.github.mightyx3n.simpletv.ui.lockFocus(window.decorView) { v -> v.parent === appsGrid }
+        val pos = apps.indexOfFirst { it.pkg == pkg }
+        appsGrid.adapter?.notifyItemChanged(pos)
+        updateHints(0)
+        if (pos >= 0) focusItem(appsGrid, pos, tries = 10)
+    }
+
+    /** Puts the moved app where it is now and saves the order. */
+    private fun dropMove() {
+        val pkg = movingPkg ?: return
+        movingPkg = null
+        io.github.mightyx3n.simpletv.ui.unlockFocus(locked); locked = emptyList()
+        val all = HomeItems.apps(this).map { it.pkg }
+        prefs.appOrder = apps.map { it.pkg } + all.filter { a -> apps.none { it.pkg == a } }
+        val pos = apps.indexOfFirst { it.pkg == pkg }
+        appsGrid.adapter?.notifyItemChanged(pos)
+        updateHints(0)
     }
 
     @Suppress("unused")

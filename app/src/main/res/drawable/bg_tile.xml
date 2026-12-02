@@ -1,5 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Being moved: a blue ring instead of the white one -->
+    <item android:state_focused="true" android:state_activated="true">
+        <layer-list>
+            <item><shape><corners android:radius="17dp" /><solid android:color="#4DA3FF" /></shape></item>
+            <item android:top="3dp" android:bottom="3dp" android:left="3dp" android:right="3dp"><shape><corners android:radius="14dp" /><solid android:color="@color/focus_bg" /></shape></item>
+        </layer-list>
+    </item>
     <item android:state_focused="true">
         <layer-list>
             <item><shape><corners android:radius="17dp" /><solid android:color="@color/focus_ring" /></shape></item>

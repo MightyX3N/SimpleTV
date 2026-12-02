@@ -201,14 +201,104 @@ object Debloat {
         .removeSuffix("Activity").replace(Regex("([a-z])([A-Z])"), "$1 $2").replace('_', ' ').trim()
         .lowercase().replaceFirstChar(Char::uppercaseChar)
 
+    // ---------- The On/Off list ("What to turn off") ----------
+
+    /** One app in the list. [label] is the name the TV reports. */
+    data class AppRow(val pkg: String, val label: String, val note: String)
+    data class AppGroup(val id: String, val title: String, val note: String, val apps: List<AppRow>)
+
+    /** Presets only set the switches: Light keeps the app store and streaming apps on, Bare minimum turns all off. */
+    enum class Start(val title: String) { LIGHT("Light"), BARE_MINIMUM("Bare minimum"), NOTHING("Nothing off") }
+
+    private val keptByLight = setOf("store", "streaming")
+
+    private fun note(pkg: String, group: String, maker: String) = when {
+        pkg == "com.google.android.tungsten.setupwraith" -> "Goes off with Google TV Home, or it keeps turning Home back on"
+        group == "home" -> "SimpleTV takes its place"
+        pkg in known.getValue("ambient") -> "Replaced by a plain black screen"
+        pkg in known.getValue("assistant") -> "The mic button will do nothing"
+        pkg in known.getValue("recommendations") -> "Suggested shows and sponsored rows"
+        pkg == "com.google.android.feedback" -> "Sends usage reports to Google"
+        pkg == "com.google.android.apps.mediashell" -> "Casting from phones stops"
+        pkg == "com.android.vending" -> "Needed to get and update apps"
+        group == "streaming" -> "Streaming app"
+        group == "maker" -> "$maker's own app"
+        else -> "Google extra"
+    }
+
+    /** Every app that can be turned off on this TV, grouped. Anything not listed always stays on. */
+    fun appGroups(inv: Inventory, screens: List<MakerScreen>): List<AppGroup> {
+        val maker = makerName(inv.manufacturer)
+        val seen = HashSet<String>()
+        fun rows(group: String, vararg cats: String) = cats.flatMap { packagesFor(it, inv, screens) }
+            .filter { seen.add(it.name) }
+            // The setup app is listed right after the home apps it goes off with
+            .let { l -> if (group == "home") l.sortedBy { if (it.name == stockHome.first()) 1 else 0 } else l }
+            .map { p ->
+                // Some apps (stubs) report no name: a readable one from the package, with the package shown under it
+                val named = p.label.isNotBlank() && p.label != p.name
+                if (named) AppRow(p.name, p.label, note(p.name, group, maker))
+                else AppRow(p.name, humanize(p.name.substringAfterLast('.')), note(p.name, group, maker) + " · " + p.name)
+            }
+        return listOf(
+            AppGroup("home", "HOME SCREEN", "", rows("home", "home")),
+            AppGroup("voice", "SCREENSAVER & VOICE", "", rows("voice", "ambient", "assistant")),
+            AppGroup("extras", "BACKGROUND EXTRAS", "", rows("extras", "recommendations", "extras")),
+            AppGroup("store", "APP STORE", "", rows("store", "playstore")),
+            AppGroup("streaming", "STREAMING APPS", "Shown on the Apps page while on", rows("streaming", "streaming")),
+            AppGroup("maker", "${maker.uppercase()} APPS", "", rows("maker", "maker")),
+        ).filter { it.apps.isNotEmpty() }
+    }
+
+    /** The apps a preset switches off. */
+    fun startOff(start: Start, groups: List<AppGroup>): Set<String> = when (start) {
+        Start.LIGHT -> groups.filter { it.id !in keptByLight }.flatMap { it.apps }.map { it.pkg }.toSet()
+        Start.BARE_MINIMUM -> groups.flatMap { it.apps }.map { it.pkg }.toSet()
+        Start.NOTHING -> emptySet()
+    }
+
+    /** The preset the switches match right now, or null when changed by hand. */
+    fun matchingStart(off: Set<String>, groups: List<AppGroup>): Start? {
+        val listed = groups.flatMap { it.apps }.map { it.pkg }.toSet()
+        return Start.entries.firstOrNull { startOff(it, groups) == off.intersect(listed) }
+    }
+
+    /** Flips one switch. A home app takes the TV's other home apps with it, both ways. */
+    fun toggled(off: Set<String>, pkg: String, groups: List<AppGroup>): Set<String> {
+        val home = groups.firstOrNull { it.id == "home" }?.apps?.map { it.pkg }.orEmpty()
+        val target = if (pkg in home) home.toSet() else setOf(pkg)
+        return if (pkg in off) off - target else off + target
+    }
+
+    /**
+     * The TV's own home apps go on and off together: Google TV's setup app turns Home straight back on
+     * when Home alone is off, and a home app left on alone would take Home back from SimpleTV.
+     */
+    fun linked(off: Set<String>, groups: List<AppGroup>): Set<String> {
+        val home = groups.firstOrNull { it.id == "home" }?.apps?.map { it.pkg }.orEmpty()
+        if (home.isEmpty()) return off
+        return if (home.any { it in off }) off + home else off - home.toSet()
+    }
+
     /** [disable]: apps to turn off. [enable]: apps an earlier setup turned off that are no longer chosen. */
     data class Plan(val disable: List<PackageEntry>, val commands: List<String>, val enable: List<String> = emptyList(), val late: List<String> = emptyList())
 
     /** Everything setup will do over ADB, as shell commands. Same plan on the TV and in the desktop installer. */
     fun plan(inv: Inventory, cfg: SetupConfig, screens: List<MakerScreen>, homeComponent: String): Plan {
-        val cats = cfg.categoriesToTurnOff()
         val pkgs = LinkedHashMap<String, PackageEntry>()
-        cats.forEach { c -> packagesFor(c, inv, screens).forEach { pkgs[it.name] = it } }
+        val ambientOff: Boolean
+        if (cfg.offApps != null) {
+            // Chosen app by app: only apps in the list can be turned off, the home apps together
+            val groups = appGroups(inv, screens)
+            val off = linked(cfg.offApps.toSet(), groups)
+            val byName = inv.packages.associateBy { it.name }
+            groups.flatMap { it.apps }.filter { it.pkg in off }.forEach { r -> byName[r.pkg]?.let { pkgs[it.name] = it } }
+            ambientOff = known.getValue("ambient").any { it in pkgs }
+        } else {
+            val cats = cfg.categoriesToTurnOff()
+            cats.forEach { c -> packagesFor(c, inv, screens).forEach { pkgs[it.name] = it } }
+            ambientOff = "ambient" in cats
+        }
         val kept = screens.map { it.pkg }.toSet()
         inv.packages.filter { it.name in cfg.extraPackages && (it.enabled || it.name in inv.turnedOff) && !isProtected(it, inv, kept) }.forEach { pkgs[it.name] = it }
         val enabledNow = inv.packages.filter { it.enabled }.map { it.name }.toSet()
@@ -234,7 +324,7 @@ object Debloat {
         cmds += "appops set $own GET_USAGE_STATS allow"
         // Not MANAGE_EXTERNAL_STORAGE here: changing it stops SimpleTV (it's granted when "From USB" is used)
         cmds += "pm grant $own android.permission.WRITE_SECURE_SETTINGS"
-        if ("ambient" in cats) {
+        if (ambientOff) {
             cmds += "settings put secure screensaver_components $own/.BlackScreenDream"
             cmds += "settings put secure screensaver_default_component $own/.BlackScreenDream"
         } else {

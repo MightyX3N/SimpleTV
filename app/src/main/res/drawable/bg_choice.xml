@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Preset choices ("Start from"): the chosen one has a fill, the others none (mockup SetupTurnOff) -->
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:state_focused="true">
+        <layer-list>
+            <item><shape><corners android:radius="21dp" /><solid android:color="@color/focus_ring" /></shape></item>
+            <item android:top="3dp" android:bottom="3dp" android:left="3dp" android:right="3dp"><shape><corners android:radius="18dp" /><solid android:color="@color/focus_bg" /></shape></item>
+        </layer-list>
+    </item>
+    <item android:state_selected="true"><inset android:inset="3dp"><shape><corners android:radius="18dp" /><solid android:color="#2C3038" /></shape></inset></item>
+    <item><inset android:inset="3dp"><shape><solid android:color="@android:color/transparent" /></shape></inset></item>
+</selector>

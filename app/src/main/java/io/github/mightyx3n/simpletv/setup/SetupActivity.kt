@@ -53,6 +53,7 @@ class SetupActivity : Activity() {
     private lateinit var titleView: TextView
     private lateinit var subView: TextView
     private lateinit var content: LinearLayout
+    private lateinit var fixedTop: LinearLayout
     private lateinit var buttons: LinearLayout
     private var step = 1
     private val stepNames = listOf("Access", "Found on your TV", "TV channels", "What to turn off", "Finish")
@@ -79,6 +80,7 @@ class SetupActivity : Activity() {
             // Sent by the desktop installer ("Send to the TV and finish there"): choices come filled in.
             runCatching { SetupConfig.decode(b64) }.getOrNull()?.let { c ->
                 cfg = c
+                sentPreset = c.preset
                 channelChoice = if (c.channels.ownPlaylistUrl.isNotBlank()) 1 else 2
                 ownUrl = c.channels.ownPlaylistUrl; ownGuide = c.channels.ownGuideUrl
             }
@@ -100,8 +102,21 @@ class SetupActivity : Activity() {
         titleView = text("", 22f, bold = true)
         subView = text("", 12f, R.color.text_muted, lines = 3)
         right.addView(vbox(5).apply { addView(titleView); addView(subView) })
+        fixedTop = vbox(0)
+        right.addView(fixedTop, lp())
         content = vbox(8).apply { setPadding(dp(14), dp(6), dp(14), dp(8)) }
-        right.addView(ScrollView(this).apply { addView(content); clipToPadding = false }, lp(-1, 0, 1f))
+        // The list scrolls and shows a scrollbar whenever there is more than fits
+        val scroll = ScrollView(this).apply {
+            addView(content); clipToPadding = false
+            isVerticalScrollBarEnabled = true; isScrollbarFadingEnabled = false
+            scrollBarStyle = View.SCROLLBARS_OUTSIDE_OVERLAY
+            scrollBarSize = dp(4)
+            if (android.os.Build.VERSION.SDK_INT >= 29) {
+                verticalScrollbarTrackDrawable = android.graphics.drawable.GradientDrawable().apply { cornerRadius = dp(2).toFloat(); setColor(0xFF23262C.toInt()) }
+                verticalScrollbarThumbDrawable = android.graphics.drawable.GradientDrawable().apply { cornerRadius = dp(2).toFloat(); setColor(0xFF5A606A.toInt()) }
+            }
+        }
+        right.addView(scroll, lp(-1, 0, 1f))
         buttons = hbox(8).apply { gravity = Gravity.END }
         right.addView(buttons, lp())
         root.addView(right, lp(0, -1, 1f))
@@ -145,6 +160,7 @@ class SetupActivity : Activity() {
         step = n
         drawSteps()
         content.removeAllViews()
+        fixedTop.removeAllViews()
         when (n) {
             1 -> access()
             2 -> found()
@@ -248,7 +264,7 @@ class SetupActivity : Activity() {
                         tick.on = sc.component in shown
                     }
                     line.addView(r, lp(0, -2, 1f))
-                    line.addView(pill("Right · open it") { runCatching { startActivity(Intent().setComponent(ComponentName(sc.pkg, sc.cls))) }.onFailure { Toast.makeText(this, "This screen can't be opened directly", Toast.LENGTH_SHORT).show() } }, LinearLayout.LayoutParams(-2, dp(36)))
+                    line.addView(pill("Right · open it") { runCatching { startActivity(io.github.mightyx3n.simpletv.data.ScreenIntents.intent(this, sc.pkg, sc.cls)) }.onFailure { Toast.makeText(this, "This screen can't be opened directly", Toast.LENGTH_SHORT).show() } }, LinearLayout.LayoutParams(-2, dp(36)))
                     content.addView(line, lp())
                     if (i == 0) r.requestFocus()
                 }
@@ -298,87 +314,108 @@ class SetupActivity : Activity() {
             .setPositiveButton("OK") { _, _ -> onOk(e.text.toString().trim()) }.setNegativeButton("Cancel", null).show()
     }
 
-    // ---------- 4. What to turn off ----------
-    private var selected: MutableSet<String>? = null
+    // ---------- 4. What to turn off (mockup: SetupTurnOff) ----------
+    /** Apps switched Off. Presets only set these switches. */
+    private var offSel: MutableSet<String>? = null
+    /** The preset chosen in the desktop installer's "Send to the TV" (CUSTOM there means "fine-tune on the TV"). */
+    private var sentPreset: Preset? = null
 
     private fun turnOff() {
         titleView.text = "What to turn off"
-        subView.text = "Apps are turned off, not deleted, so everything can be switched back."
-        setButtons("Back" to { go(3) }, "Turn off & finish" to { go(5) }, focusLast = false)
+        subView.text = "Each app is On or Off. Off means turned off, not deleted, so it can be switched back on anytime."
+        setButtons("Back" to { go(3) }, "Apply & finish" to { go(5) }, focusLast = false)
         val inv = inventory ?: InventoryCollector.collect(this).also { inventory = it }
-        val sel = selected ?: cfg.categoriesToTurnOff().toMutableSet().also { selected = it }
         val maker = Debloat.makerName(inv.manufacturer)
-        val keptScreens = screens // every maker settings screen is kept, shown or not
-        val counts = Debloat.categories.associate { it.id to Debloat.packagesFor(it.id, inv, keptScreens).size }
+        val groups = Debloat.appGroups(inv, screens) // every maker settings screen is kept, shown or not
+        val listed = groups.flatMap { it.apps }.map { it.pkg }
+        // Redo: start from what is off on the TV now; first time: Light
+        val off = offSel ?: (cfg.offApps?.toMutableSet()
+            ?: when (sentPreset) {
+                Preset.LIGHT -> Debloat.startOff(Debloat.Start.LIGHT, groups).toMutableSet()
+                Preset.BARE_MINIMUM -> Debloat.startOff(Debloat.Start.BARE_MINIMUM, groups).toMutableSet()
+                else -> if (inv.turnedOff.isNotEmpty()) inv.turnedOff.toMutableSet() else Debloat.startOff(Debloat.Start.LIGHT, groups).toMutableSet()
+            }).also { offSel = it }
 
-        val presets = hbox(6)
-        presets.addView(text("Preset", 11f, R.color.text_muted).apply { setPadding(0, 0, dp(6), 0) })
-        listOf(Preset.LIGHT to "Light", Preset.BARE_MINIMUM to "Bare minimum", Preset.CUSTOM to "Custom", null to "Nothing").forEach { (p, name) ->
-            presets.addView(pill(name) {
-                focusPreset = name
-                if (p == null) { cfg = cfg.copy(preset = Preset.CUSTOM, turnOff = emptySet()); selected = mutableSetOf() } // turns everything back on
-                else {
-                    cfg = cfg.copy(preset = p)
-                    if (p != Preset.CUSTOM) selected = cfg.categoriesToTurnOff().toMutableSet()
-                }
-                go(4)
-            }.apply {
-                isSelected = if (p == null) cfg.preset == Preset.CUSTOM && sel.isEmpty() else cfg.preset == p && (p != Preset.CUSTOM || sel.isNotEmpty())
-                if (focusPreset == name) presetToFocus = this
-            },
-                LinearLayout.LayoutParams(-2, dp(32)))
-        }
-        val total = Debloat.plan(inv, SetupConfig(Preset.CUSTOM, sel), keptScreens, "x").disable.size
-        presets.addView(View(this), lp(0, 1, 1f))
-        presets.addView(text("$total apps · nothing deleted · undo anytime", 10f, R.color.text_dim))
-        content.addView(presets, lp())
-
-        val cols = hbox(12).apply { gravity = Gravity.TOP }
-        val leftCol = vbox(4); val rightCol = vbox(4)
-        leftCol.addView(label("TURN OFF"))
-        rightCol.addView(label("KEEP (YOUR CHOICE)"))
-        var first: View? = null
-        Debloat.categories.forEach { c ->
-            val n = counts[c.id] ?: 0
-            if (n == 0) return@forEach
-            val title = when (c.id) { "maker" -> "$maker apps & promotions"; "streaming" -> "Streaming apps ($n found)"; else -> c.title }
-            val off = Debloat.packagesFor(c.id, inv, keptScreens).count { it.name in inv.turnedOff }
-            val r = Row(this, title, c.subtitle + if (off > 0) " · $off off now" else "")
-            r.addView(TickBox(this, c.id in sel), 0, LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(12) })
-            if (focusRow == c.id) rowToFocus = r
-            r.setOnClickListener {
-                focusRow = c.id
-                if (c.id in sel) sel -= c.id else sel += c.id
-                cfg = cfg.copy(preset = Preset.CUSTOM, turnOff = sel.toSet())
-                go(4)
+        // Above the list: presets and the count (they don't scroll away)
+        val presets = hbox(5).apply { setPadding(dp(14), dp(10), dp(14), dp(4)) }
+        presets.addView(text("Start from", 11f, R.color.text_muted).apply { setPadding(0, 0, dp(4), 0) })
+        val pills = Debloat.Start.entries.associateWith { st ->
+            pill(st.title) { applyStart(st) }.also {
+                it.background = ContextCompat.getDrawable(this, R.drawable.bg_choice)
+                it.textSize = 11f; it.minHeight = 0; it.minimumHeight = 0
+                presets.addView(it, LinearLayout.LayoutParams(-2, dp(26)))
             }
-            (if (c.keepGroup) rightCol else leftCol).addView(r, lp())
-            if (first == null) first = r
         }
-        rightCol.addView(label("ALWAYS KEPT").apply { setPadding(0, dp(10), 0, dp(2)) })
-        listOf("TV inputs & Live TV service" to "HDMI and antenna need it", "Settings, keyboard, remote & CEC" to "The TV must stay fixable",
-            "$maker settings screens (${screens.size})" to "Everything found in step 2").forEach { (t, s) ->
-            rightCol.addView(hbox(12).apply {
-                setPadding(dp(14), dp(8), dp(14), dp(8))
-                background = ContextCompat.getDrawable(this@SetupActivity, R.drawable.bg_card)
-                addView(android.widget.ImageView(this@SetupActivity).apply { setImageResource(R.drawable.ic_lock); imageTintList = android.content.res.ColorStateList.valueOf(col(R.color.text_dim)) }, LinearLayout.LayoutParams(dp(15), dp(15)))
-                addView(vbox(2).apply { addView(text(t, 12f, R.color.text, bold = true)); addView(text(s, 10f, R.color.text_dim)) })
+        presets.addView(View(this), lp(0, 1, 1f))
+        val count = text("", 10f, R.color.text_dim)
+        presets.addView(count)
+        fixedTop.addView(presets, lp())
+
+        val rows = HashMap<String, Row>()
+        fun refreshState() {
+            rows.forEach { (pkg, r) ->
+                val on = pkg !in off
+                r.setSwitch(on)
+                r.valueView?.text = if (on) "On" else "Off"
+                r.valueView?.setTextColor(android.content.res.ColorStateList(arrayOf(intArrayOf(android.R.attr.state_focused), intArrayOf()),
+                    intArrayOf(if (on) 0xFF1E9E55.toInt() else 0xFF3D434D.toInt(), if (on) col(R.color.green) else 0xFFA3A9B3.toInt())))
+            }
+            val nOff = listed.count { it in off }
+            count.text = "$nOff apps off · ${listed.size - nOff} on · nothing deleted"
+            val match = Debloat.matchingStart(off, groups)
+            pills.forEach { (st, b) ->
+                b.isSelected = st == match
+                b.setTypeface(android.graphics.Typeface.DEFAULT, if (st == match) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
+                b.setTextColor(android.content.res.ColorStateList(arrayOf(intArrayOf(android.R.attr.state_focused), intArrayOf(android.R.attr.state_selected), intArrayOf()),
+                    intArrayOf(col(R.color.focus_text), col(R.color.text), 0xFFA3A9B3.toInt())))
+            }
+        }
+        startApplier = { st ->
+            off.clear(); off += Debloat.startOff(st, groups)
+            refreshState()
+        }
+
+        var firstRow: View? = null; var lastRow: View? = null
+        groups.forEach { g ->
+            content.addView(hbox().apply {
+                setPadding(0, dp(5), 0, 0)
+                addView(label(g.title), lp(0, -2, 1f))
+                if (g.note.isNotEmpty()) addView(text(g.note, 9f, R.color.text_dim))
             }, lp())
+            g.apps.forEach { a ->
+                val r = Row(this, a.label, a.note, value = "Off", switchOn = false)
+                r.minimumHeight = dp(33)
+                r.onOffStyle()
+                r.titleView.textSize = 12f; r.titleView.setTypeface(r.titleView.typeface, android.graphics.Typeface.BOLD)
+                r.subtitleView?.textSize = 9f
+                r.valueView?.apply { textSize = 11f; setTypeface(typeface, android.graphics.Typeface.BOLD); gravity = Gravity.END; minWidth = dp(24) }
+                (r.getChildAt(r.childCount - 1).layoutParams as LinearLayout.LayoutParams).apply { width = dp(32); height = dp(18); marginStart = dp(7) }
+                r.setOnClickListener {
+                    // The TV's own home apps switch together (its setup app turns Home back on otherwise)
+                    val now = Debloat.toggled(off.toSet(), a.pkg, groups)
+                    off.clear(); off += now
+                    refreshState()
+                }
+                rows[a.pkg] = r
+                content.addView(r, lp())
+                if (firstRow == null) firstRow = r
+                lastRow = r
+            }
         }
-        cols.addView(leftCol, lp(0, -2, 1f)); cols.addView(rightCol, lp(0, -2, 1f))
-        content.addView(cols, lp())
-        // The "always kept" cards below the right column can't be focused, so Down from the last row of either column
-        // would find nothing: both lead to "Turn off & finish" (standard next-focus ids, no key handling)
-        val finishId = buttons.getChildAt(buttons.childCount - 1)?.id ?: View.NO_ID
-        listOf(leftCol, rightCol).forEach { col -> (0 until col.childCount).map { col.getChildAt(it) }.lastOrNull { it.isFocusable }?.nextFocusDownId = finishId }
-        // After picking a preset, focus stays on it; otherwise the first row
-        (presetToFocus ?: rowToFocus ?: first)?.requestFocus()
-        focusPreset = null; presetToFocus = null; focusRow = null; rowToFocus = null
+        if (groups.isEmpty()) content.addView(text("Nothing on this TV needs turning off.", 12f, R.color.text_muted), lp())
+        refreshState()
+
+        // Below the list: what's never in it, next to the buttons
+        buttons.addView(text("Not in the list: TV inputs, Settings, keyboard, remote and $maker's own screens. They always stay on.", 9.5f, R.color.text_dim, lines = 2).apply {
+            gravity = Gravity.CENTER_VERTICAL
+        }, 0, lp(0, -1, 1f).apply { marginEnd = dp(8) })
+        // Down from the last app goes to "Apply & finish" (standard next-focus id, no key handling)
+        lastRow?.nextFocusDownId = buttons.getChildAt(buttons.childCount - 1)?.id ?: View.NO_ID
+        (firstRow ?: buttons.getChildAt(buttons.childCount - 1))?.requestFocus()
     }
-    private var focusRow: String? = null
-    private var rowToFocus: View? = null
-    private var focusPreset: String? = null
-    private var presetToFocus: View? = null
+
+    private var startApplier: ((Debloat.Start) -> Unit)? = null
+    private fun applyStart(st: Debloat.Start) { startApplier?.invoke(st) }
 
     // ---------- 5. Finish ----------
     private fun finishStep() {
@@ -396,8 +433,10 @@ class SetupActivity : Activity() {
             1 -> ChannelSetup(ownPlaylistUrl = ownUrl, ownGuideUrl = ownGuide)
             else -> ChannelSetup()
         }
-        val finalCfg = cfg.copy(channels = channelsCfg, shownMakerScreens = shown.toList(), turnOff = selected ?: cfg.turnOff,
-            preset = if (selected != null && selected != cfg.categoriesToTurnOff()) Preset.CUSTOM else cfg.preset)
+        val inv0 = inventory ?: InventoryCollector.collect(this).also { inventory = it }
+        val groups0 = Debloat.appGroups(inv0, screens)
+        val offApps = offSel?.toList() ?: cfg.offApps ?: Debloat.startOff(if (sentPreset == Preset.BARE_MINIMUM) Debloat.Start.BARE_MINIMUM else Debloat.Start.LIGHT, groups0).toList()
+        val finalCfg = cfg.copy(channels = channelsCfg, shownMakerScreens = shown.toList(), offApps = offApps)
         thread {
             fun say(s: String, p: Int) = runOnUiThread { lines.addView(text(s, 12f)); bar.progress = p }
             val inv = inventory ?: InventoryCollector.collect(this)
@@ -406,9 +445,9 @@ class SetupActivity : Activity() {
             var late = emptyList<String>()
             // Choices are saved first, so channels and settings are kept even if turning apps off is interrupted
             SetupApply.saveChoices(this, finalCfg, screens)
-            ProblemLog.add("Setup started on ${InventoryCollector.deviceName()} (Android ${android.os.Build.VERSION.RELEASE}) · ${finalCfg.categoriesToTurnOff().sorted()}")
+            ProblemLog.add("Setup started on ${InventoryCollector.deviceName()} (Android ${android.os.Build.VERSION.RELEASE}) · ${offApps.size} apps off: ${offApps.sorted()}")
             if (!withoutAccess) {
-                val plan = Debloat.plan(inv, finalCfg.copy(preset = Preset.CUSTOM, turnOff = finalCfg.categoriesToTurnOff()), screens, ComponentName(this, HomeActivity::class.java).flattenToShortString())
+                val plan = Debloat.plan(inv, finalCfg, screens, ComponentName(this, HomeActivity::class.java).flattenToShortString())
                 val total = plan.commands.size
                 val progress = runOnUiThreadAndGet { text("Connecting…", 11f, R.color.text_muted).also { lines.addView(it) } }
                 val res = SelfAdb.use(this) { k ->

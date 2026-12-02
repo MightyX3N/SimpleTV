@@ -9,6 +9,10 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -82,7 +86,8 @@ object S {
     var saved by mutableStateOf(false)
     val selected get() = tvs.filter { it.selected && it.ready }
 
-    fun cfgFor(tv: Tv): SetupConfig = (if (sameTurnOff && sameChannels) cfg else tv.config ?: cfg).copy(shownMakerScreens = tv.shown.toList())
+    /** Each TV's choices: the same Off list for all, or the TV's own when "Same for all TVs" is unticked. */
+    fun cfgFor(tv: Tv): SetupConfig = cfg.copy(shownMakerScreens = tv.shown.toList(), offApps = if (sameTurnOff) cfg.offApps else tv.config?.offApps ?: cfg.offApps)
 }
 
 private val FULL = listOf("Connect TVs", "Found on your TV", "TV channels", "What to turn off", "Install")
@@ -262,7 +267,7 @@ fun FoundScreen() {
         if (tv.screens.isEmpty()) T("No extra settings screens found on this TV. SimpleTV opens Android's own settings instead.", 14, C.muted)
         tv.screens.forEach { s ->
             CheckRow(s.title, s.subtitle, s.component in tv.shown, if (s.recognised) C.dim else C.amber, dashed = !s.recognised, trailing = {
-                SmallBtn("Open on TV") { Thread { tv.sh("am start -n ${s.component}") }.start() }
+                SmallBtn("Open on TV") { Thread { tv.sh(openScreenCommand(tv, s)) }.start() }
             }) { on -> tv.shown = if (on) tv.shown + s.component else tv.shown - s.component }
         }
     }
@@ -316,62 +321,73 @@ fun OptionBox(selected: Boolean, title: String, sub: String, onPick: () -> Unit,
 }
 
 
-// ---------- 10. What to turn off ----------
+// ---------- 10. What to turn off (mockup: InstallerChoose) ----------
+/** Where the list starts: what's off on the TV now (redo), or Light. */
+private fun defaultOff(tv: Tv): Set<String> {
+    val inv = tv.inventory ?: return emptySet()
+    return if (inv.turnedOff.isNotEmpty()) inv.turnedOff.toSet() else Debloat.startOff(Debloat.Start.LIGHT, Debloat.appGroups(inv, tv.screens))
+}
+
 @Composable
 fun TurnOffScreen() {
     val scope = rememberCoroutineScope()
     val tvs = S.selected
     val tv = tvs.getOrNull(S.tab) ?: return
-    val inv = tv.inventory ?: return
-    val cats = S.cfg.categoriesToTurnOff()
-    val maker = tv.maker
-    Page("What should be turned off?", "Apps are disabled, not deleted, so everything can be switched back.", footer = {
-        val count = tvs.sumOf { t -> t.inventory?.let { Debloat.plan(it, S.cfgFor(t), t.screens, HOME).disable.size } ?: 0 }
-        T(if (tvs.size > 1) (if (S.sameTurnOff) "Same for all TVs" else "Per TV") + " · $count apps · nothing deleted · undo anytime" else "$count apps will be turned off · nothing deleted · undo anytime", 14, C.muted)
-        Spacer(Modifier.weight(1f))
+    tv.inventory ?: return
+    val same = S.sameTurnOff || tvs.size == 1
+    // The list: this TV's apps, or every TV's apps together when the choice is the same for all
+    val shownTvs = if (same) tvs else listOf(tv)
+    val perTv = shownTvs.map { t -> Debloat.appGroups(t.inventory ?: return@map emptyList(), t.screens) }
+    val groups = perTv.flatten().groupBy { it.id }.map { (_, gs) ->
+        gs.first().copy(apps = gs.flatMap { it.apps }.distinctBy { it.pkg })
+    }.sortedBy { g -> perTv.flatten().indexOfFirst { it.id == g.id } }
+    val listed = groups.flatMap { it.apps }.map { it.pkg }.toSet()
+    if (S.cfg.offApps == null) S.cfg = S.cfg.copy(offApps = tvs.flatMap { defaultOff(it) }.distinct())
+    val off: Set<String> = (if (same) S.cfg.offApps else tv.config?.offApps ?: S.cfg.offApps).orEmpty().toSet()
+    fun setOff(new: Set<String>) {
+        val linked = Debloat.linked(new, groups).toList()
+        if (same) S.cfg = S.cfg.copy(offApps = linked) else tv.config = S.cfgFor(tv).copy(offApps = linked)
+    }
+    val nOff = listed.count { it in off }
+    val match = Debloat.matchingStart(off, groups)
+
+    Page("What should be turned off?", "Each app is On or Off. Off means turned off, not deleted, so it can be switched back.", scrolls = false, headerEnd = {
+        if (tvs.size > 1) Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { S.sameTurnOff = !S.sameTurnOff }) {
+            androidx.compose.material3.Checkbox(S.sameTurnOff, { S.sameTurnOff = it }, Modifier.size(16.dp)); Spacer(Modifier.width(8.dp)); T("Same for all TVs", 13, C.soft)
+        }
+        Segmented(Debloat.Start.entries.map { it.title }, Debloat.Start.entries.indexOf(match)) { i -> setOff(Debloat.startOff(Debloat.Start.entries[i], groups)) }
+    }, footer = {
+        Column(Modifier.weight(1f)) {
+            val scopeText = when { tvs.size == 1 -> "nothing deleted"; same -> if (tvs.size == 2) "same for both TVs" else "same for all ${tvs.size} TVs"; else -> "for ${tv.name}" }
+            T("$nOff apps off · ${listed.size - nOff} on · $scopeText", 13, C.dim)
+            T("Not listed: TV inputs, Settings, keyboard, remote and the maker's own screens, always on.", 13, C.dim)
+        }
         Btn("Back") { S.step = 3 }
         Btn(if (tvs.size > 1) "Install on ${tvs.size} TVs" else "Install SimpleTV", primary = true) { S.step = 5; scope.launch { installAll() } }
     }) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-            if (tvs.size > 1) Tabs(tvs, S.tab) { S.tab = it }
-            Spacer(Modifier.weight(1f))
-            if (tvs.size > 1) Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { S.sameTurnOff = !S.sameTurnOff }) {
-                androidx.compose.material3.Checkbox(S.sameTurnOff, { S.sameTurnOff = it }, Modifier.size(16.dp)); Spacer(Modifier.width(8.dp)); T("Same for all TVs", 13, C.soft)
+        if (!same) Tabs(tvs, S.tab) { S.tab = it }
+        val state = rememberScrollState()
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            Row(Modifier.fillMaxWidth().verticalScroll(state).padding(end = 20.dp), horizontalArrangement = Arrangement.spacedBy(24.dp)) {
+                // Two columns like the mockup: what's usually off on the left, what's usually kept on the right
+                val left = groups.filter { it.id in setOf("home", "voice", "extras") }
+                val right = groups - left.toSet()
+                listOf(left, right).forEach { col ->
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        col.forEach { g ->
+                            GroupLabel(g.title, g.note)
+                            g.apps.forEach { a -> AppSwitchRow(a.label, a.note, a.pkg !in off) { setOff(Debloat.toggled(off, a.pkg, groups)) } }
+                        }
+                    }
+                }
             }
-            Segmented(listOf("Light", "Bare minimum", "Custom"), S.cfg.preset.ordinal) { i ->
-                S.cfg = S.cfg.copy(preset = Preset.entries[i], turnOff = if (Preset.entries[i] == Preset.CUSTOM) S.cfg.categoriesToTurnOff() else S.cfg.turnOff)
-            }
+            androidx.compose.foundation.VerticalScrollbar(
+                androidx.compose.foundation.rememberScrollbarAdapter(state),
+                Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(8.dp).clip(RoundedCornerShape(4.dp)).background(C.hi),
+                style = androidx.compose.foundation.ScrollbarStyle(minimalHeight = 32.dp, thickness = 8.dp, shape = RoundedCornerShape(4.dp),
+                    hoverDurationMillis = 0, unhoverColor = Color(0xFF5A606A), hoverColor = Color(0xFF6A707A)),
+            )
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(24.dp)) {
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Label("Turn off")
-                Debloat.categories.filter { !it.keepGroup }.forEach { c -> catRow(c, inv, tv, cats, maker) }
-            }
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Label("Keep (your choice)")
-                Debloat.categories.filter { it.keepGroup }.forEach { c -> catRow(c, inv, tv, cats, maker) }
-                Spacer(Modifier.height(8.dp)); Label("Always kept")
-                LockRow("TV inputs & Live TV service", "HDMI and antenna need it")
-                LockRow("Settings, keyboard, remote & CEC", "The TV must stay fixable")
-                LockRow("$maker settings screens (${tv.screens.size})", "Everything found in step 2, incl. focus & keystone")
-            }
-        }
-    }
-}
-
-@Composable
-private fun catRow(c: io.github.mightyx3n.simpletv.core.Category, inv: io.github.mightyx3n.simpletv.core.Inventory, tv: Tv, cats: Set<String>, maker: String) {
-    val pkgs = Debloat.packagesFor(c.id, inv, tv.screens)
-    val n = pkgs.size
-    if (n == 0) return
-    val title = when (c.id) { "maker" -> "$maker apps & promotions"; "streaming" -> "Streaming apps ($n found)"; else -> c.title }
-    // Mockup: "Netflix, YouTube… kept apps show on the Apps page"
-    val off = pkgs.count { it.name in inv.turnedOff }
-    val sub = (if (c.id == "streaming") pkgs.take(2).joinToString(", ") { it.label } + (if (n > 2) "…" else "") + " · kept apps show on the Apps page" else c.subtitle) +
-        if (off > 0) " · $off off now" else ""
-    CheckRow(title, sub, c.id in cats) { on ->
-        val set = cats.toMutableSet().apply { if (on) add(c.id) else remove(c.id) }
-        S.cfg = S.cfg.copy(preset = Preset.CUSTOM, turnOff = set)
     }
 }
 
@@ -385,7 +401,7 @@ private suspend fun installAll() {
                 val inv = tv.inventory ?: return@launch
                 val cfg = S.cfgFor(tv)
                 say("✓ SimpleTV ${tv.app?.version ?: ""} installed · settings kept", 0.15f)
-                val plan = Debloat.plan(inv, cfg.copy(preset = Preset.CUSTOM, turnOff = cfg.categoriesToTurnOff()), tv.screens, HOME)
+                val plan = Debloat.plan(inv, if (cfg.offApps != null) cfg else cfg.copy(preset = Preset.CUSTOM, turnOff = cfg.categoriesToTurnOff()), tv.screens, HOME)
                 val newlyOff = ArrayList<String>(); val backOn = ArrayList<String>()
                 var homeRestored = false
                 plan.commands.forEachIndexed { i, cmd ->
@@ -441,6 +457,7 @@ fun InstallScreen() {
 @Composable
 fun SendScreen() {
     val scope = rememberCoroutineScope()
+    if (S.cfg.offApps != null) S.cfg = S.cfg.copy(offApps = null)
     val tv = S.selected.firstOrNull()
     Page("Send SimpleTV to the TV", "Your choices are sent along. The TV runs the setup over this connection, and you check the rest on the TV.", footer = {
         Spacer(Modifier.weight(1f)); if (S.busy.isNotEmpty()) T(S.busy, 14, C.amber) else if (S.error.isNotEmpty()) T(S.error, 14, C.amber, maxLines = 2, modifier = Modifier.weight(1f, fill = false))
@@ -454,7 +471,8 @@ fun SendScreen() {
         }
         Card {
             Label("What to turn off")
-            Segmented(listOf("Light", "Bare minimum", "Fine-tune on the TV"), S.cfg.preset.ordinal) { S.cfg = S.cfg.copy(preset = Preset.entries[it]) }
+            // The TV starts its On/Off list from this preset (an app-by-app list from an earlier TV doesn't carry over here)
+            Segmented(listOf("Light", "Bare minimum", "Fine-tune on the TV"), S.cfg.preset.ordinal) { S.cfg = S.cfg.copy(preset = Preset.entries[it], offApps = null) }
         }
         Card {
             Label("TV channels")
@@ -511,3 +529,19 @@ fun FinishOnTvScreen() {
 
 @Suppress("unused") private val unusedShapes = listOf(CircleShape)
 @Suppress("unused") @Composable private fun unusedCol() = Column(Modifier.heightIn(1.dp)) {}
+
+/**
+ * Opens a maker screen with the action its manifest lists (some, like Xiaomi's keystone, close at once without it).
+ * The actions are read from the TV with dumpsys, not written into SimpleTV.
+ */
+fun openScreenCommand(tv: Tv, s: io.github.mightyx3n.simpletv.core.MakerScreen): String {
+    val dump = runCatching { tv.sh("dumpsys package ${s.pkg}") }.getOrDefault("")
+    val short = if (s.cls.startsWith(s.pkg + ".")) s.pkg + "/" + s.cls.removePrefix(s.pkg) else s.component
+    val lines = dump.lines()
+    val actions = lines.indices.filter { lines[it].contains(" $short ") || lines[it].contains(" ${s.component} ") }
+        .flatMap { i -> lines.drop(i + 1).takeWhile { it.trim().startsWith("Action:") || it.trim().startsWith("Category:") || it.trim().startsWith("mPriority") }
+            .filter { it.trim().startsWith("Action:") }.map { it.substringAfter('"').substringBefore('"') } }
+        .distinct()
+    val action = actions.firstOrNull { it != "android.intent.action.MAIN" } ?: actions.firstOrNull()
+    return "am start -n ${s.component}" + (action?.let { " -a $it" } ?: "")
+}

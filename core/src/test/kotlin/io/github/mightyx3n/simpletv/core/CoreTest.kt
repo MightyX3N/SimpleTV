@@ -152,6 +152,49 @@ https://example.com/dr2.m3u8
         assertEquals(listOf("com.google.android.apps.tv.dreamx"), plan.enable)
     }
 
+    @Test fun onOffListGroupsEveryAppAndPresetsOnlySetSwitches() {
+        val screens = Debloat.findMakerScreens(inv)
+        val groups = Debloat.appGroups(inv, screens)
+        assertEquals(listOf("home", "voice", "store", "streaming", "maker"), groups.map { it.id })
+        // Home first, its setup app right after; the label is what the TV reports
+        assertEquals(listOf("com.google.android.apps.tv.launcherx", "com.google.android.tungsten.setupwraith"), groups[0].apps.map { it.pkg })
+        assertEquals("Netflix", groups.first { it.id == "streaming" }.apps.single().label)
+        assertEquals("XIAOMI APPS", groups.last().title)
+        // Protected apps, inputs, settings, the maker's kept screens and other launchers are never in the list
+        val listed = groups.flatMap { it.apps }.map { it.pkg }
+        listOf("com.xiaomi.projector.keystone", "com.xiaomi.tvinput", "com.android.tv.settings", "io.github.mightyx3n.korie", "io.github.mightyx3n.simpletv")
+            .forEach { assertFalse(it in listed, it) }
+        // Light keeps the store and streaming apps on; Bare minimum turns everything off; Nothing off none
+        val light = Debloat.startOff(Debloat.Start.LIGHT, groups)
+        assertFalse("com.android.vending" in light); assertFalse("com.netflix.ninja" in light); assertTrue("com.mitv.appstore" in light)
+        assertEquals(listed.toSet(), Debloat.startOff(Debloat.Start.BARE_MINIMUM, groups))
+        assertEquals(Debloat.Start.LIGHT, Debloat.matchingStart(light, groups))
+        assertEquals(null, Debloat.matchingStart(light - "com.mitv.appstore", groups))
+        // Same plan as choosing Light the old way
+        val byApps = Debloat.plan(inv, SetupConfig(offApps = light.toList()), screens, "x/.y")
+        val byCats = Debloat.plan(inv, SetupConfig(preset = Preset.LIGHT), screens, "x/.y")
+        assertEquals(byCats.disable.map { it.name }.toSet(), byApps.disable.map { it.name }.toSet())
+        assertEquals(byCats.commands.toSet(), byApps.commands.toSet())
+    }
+
+    @Test fun homeAppsSwitchTogether() {
+        val groups = Debloat.appGroups(inv, emptyList())
+        // Switching Google TV Home off takes its setup app with it, and switching either on brings both back
+        assertTrue("com.google.android.tungsten.setupwraith" in Debloat.linked(setOf("com.google.android.apps.tv.launcherx"), groups))
+        assertTrue(Debloat.linked(setOf("com.google.android.tungsten.setupwraith"), groups).containsAll(groups[0].apps.map { it.pkg }))
+        // Flipping one home switch flips them all, on and off
+        val allHome = groups[0].apps.map { it.pkg }.toSet()
+        assertEquals(allHome, Debloat.toggled(emptySet(), "com.google.android.apps.tv.launcherx", groups))
+        assertEquals(emptySet(), Debloat.toggled(allHome, "com.google.android.apps.tv.launcherx", groups))
+        assertEquals(setOf("com.android.vending"), Debloat.toggled(emptySet(), "com.android.vending", groups))
+        // Only the setup app off and nothing else: the plan still keeps them together
+        val plan = Debloat.plan(inv, SetupConfig(offApps = listOf("com.android.vending")), emptyList(), "x/.y")
+        assertEquals(listOf("com.android.vending"), plan.disable.map { it.name })
+        // Ambient off by switch: the black screensaver is set
+        val amb = Debloat.plan(inv, SetupConfig(offApps = listOf("com.google.android.apps.tv.dreamx")), emptyList(), "x/.y")
+        assertTrue(amb.commands.any { "BlackScreenDream" in it && it.startsWith("settings put") })
+    }
+
     @Test fun configRoundTrip() {
         val c = SetupConfig(preset = Preset.CUSTOM, turnOff = setOf("home"), channels = ChannelSetup(ownPlaylistUrl = "https://example.com/list.m3u"))
         assertEquals(c, SetupConfig.decode(c.encode()))

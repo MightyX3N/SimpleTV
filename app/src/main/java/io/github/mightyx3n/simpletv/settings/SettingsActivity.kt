@@ -58,6 +58,12 @@ class SettingsActivity : Activity() {
     private var releaseChecked = false
     private var releaseFailed = false
 
+    @Deprecated("Back while moving an app puts it down where it is")
+    override fun onBackPressed() {
+        if (movingRow != null) { dropMove(); return }
+        @Suppress("DEPRECATION") super.onBackPressed()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = Prefs.of(this)
@@ -249,7 +255,7 @@ class SettingsActivity : Activity() {
     private fun appsSection() {
         panel.addView(label("HOME SCREEN"))
         row("Show Apps tab", "Turn off for an inputs-only TV", switchOn = prefs.showAppsTab) { r -> prefs.showAppsTab = !prefs.showAppsTab; r.setSwitch(prefs.showAppsTab) }
-        panel.addView(label("APPS · SHOW IN: APPS TAB, INPUTS OR HIDDEN · MENU TO MOVE").apply { setPadding(0, dp(16), 0, dp(2)) })
+        panel.addView(label("APPS · SHOW IN: APPS TAB, INPUTS OR HIDDEN · HOLD OK TO MOVE").apply { setPadding(0, dp(16), 0, dp(2)) })
         val apps = HomeItems.apps(this)
         apps.forEach { app ->
             val pl = prefs.placement(app.pkg)
@@ -261,26 +267,47 @@ class SettingsActivity : Activity() {
             }
             r.addView(icon, 0, LinearLayout.LayoutParams(dp(22), dp(22)).apply { marginEnd = dp(10) })
             if (pl == Placement.HIDDEN) r.titleView.setTextColor(ContextCompat.getColorStateList(this, R.color.text_secondary_sel))
+            r.tag = app.pkg
             r.setOnClickListener {
+                if (movingRow != null) { dropMove(); return@setOnClickListener }
                 choose(app.label, listOf("Apps tab", "Inputs", "Hidden"), pl.ordinal) { prefs.setPlacement(app.pkg, Placement.entries[it]) }
             }
-            r.setOnKeyListener { _, code, e ->
-                if (code == KeyEvent.KEYCODE_MENU && e.action == KeyEvent.ACTION_UP) { moveApp(app.pkg, apps.map { it.pkg }); true } else false
+            r.setOnLongClickListener { if (movingRow == null) startMove(r); true }
+            // Move mode: Android's normal focus moves up or down to the next app, and the app being moved takes its place
+            r.setOnFocusChangeListener { _, has ->
+                val m = movingRow ?: return@setOnFocusChangeListener
+                if (!has || m === r) return@setOnFocusChangeListener
+                val to = panel.indexOfChild(r)
+                panel.removeView(m); panel.addView(m, to)
+                m.requestFocus()
             }
-            r.setOnLongClickListener { moveApp(app.pkg, apps.map { it.pkg }); true }
             panel.addView(r, lp())
         }
         panel.addView(text("Only apps kept by the installer are listed · ${apps.size} apps", 10f, R.color.text_dim).apply { setPadding(0, dp(6), 0, 0) })
     }
 
-    private fun moveApp(pkg: String, all: List<String>) {
-        AlertDialog.Builder(this).setItems(arrayOf("Move earlier", "Move later")) { _, w ->
-            val order = (prefs.appOrder.filter { it in all } + all.filter { it !in prefs.appOrder }).toMutableList()
-            val i = order.indexOf(pkg); val j = if (w == 0) i - 1 else i + 1
-            val moved = i >= 0 && j in order.indices
-            if (moved) { order[i] = order[j]; order[j] = pkg; prefs.appOrder = order }
-            refresh(if (moved) j - i else 0) // focus follows the moved app
-        }.show()
+    /** The app row being moved, or null. */
+    private var movingRow: Row? = null
+
+    private var locked: List<View> = emptyList()
+
+    private fun startMove(r: Row) {
+        movingRow = r
+        locked = io.github.mightyx3n.simpletv.ui.lockFocus(window.decorView) { v -> v.tag is String && v.parent === panel }
+        r.isActivated = true
+        r.valueView?.text = "Moving · OK to put it here"
+    }
+
+    /** Saves the order the rows are in now. */
+    private fun dropMove() {
+        val r = movingRow ?: return
+        movingRow = null
+        io.github.mightyx3n.simpletv.ui.unlockFocus(locked); locked = emptyList()
+        r.isActivated = false
+        val shown = (0 until panel.childCount).mapNotNull { panel.getChildAt(it).tag as? String }
+        val all = HomeItems.apps(this).map { it.pkg }
+        prefs.appOrder = shown + all.filter { it !in shown }
+        refresh()
     }
 
     // ---------- TV channels (mockup 14) ----------
@@ -381,7 +408,7 @@ class SettingsActivity : Activity() {
         if (screens.isEmpty() && androidScreen == null) panel.addView(text("Nothing found for this TV.", 12f, R.color.text_muted))
     }
 
-    private fun openScreen(s: MakerScreen) = open(Intent().setComponent(ComponentName(s.pkg, s.cls)))
+    private fun openScreen(s: MakerScreen) = open(io.github.mightyx3n.simpletv.data.ScreenIntents.intent(this, s.pkg, s.cls))
 
     private fun remoteSection() {
         panel.addView(label("REMOTE & HDMI-CEC"))

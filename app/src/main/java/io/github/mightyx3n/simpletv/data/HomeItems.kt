@@ -22,7 +22,7 @@ sealed class InputItem {
     }
 
     /** IPTV channels from playlists. */
-    data class Channels(val count: Int) : InputItem() {
+    data class Channels(val count: Int, val loading: Boolean = false) : InputItem() {
         override val key = KEY
         override val defaultName = "TV channels"
         override val defaultIcon = "antenna"
@@ -101,7 +101,17 @@ object HomeItems {
     }
 
     /** Apps that can be opened, minus SimpleTV itself and the TV's own settings apps. */
+    /** Installed apps with their banners, kept until an app is installed, removed or changed (see [invalidateApps]). */
+    @Volatile private var appsCache: List<AppEntry>? = null
+    fun invalidateApps() { appsCache = null }
+
     fun apps(ctx: Context): List<AppEntry> {
+        val all = appsCache ?: loadApps(ctx).also { appsCache = it }
+        val order = Prefs.of(ctx).appOrder
+        return all.sortedWith(compareBy({ order.indexOf(it.pkg).let { i -> if (i < 0) Int.MAX_VALUE else i } }, { it.label.lowercase() }))
+    }
+
+    private fun loadApps(ctx: Context): List<AppEntry> {
         val pm = ctx.packageManager
         val seen = LinkedHashMap<String, AppEntry>()
         listOf(Intent.CATEGORY_LEANBACK_LAUNCHER, Intent.CATEGORY_LAUNCHER).forEach { cat ->
@@ -115,8 +125,7 @@ object HomeItems {
                 seen[pkg] = AppEntry(pkg, ri.loadLabel(pm).toString(), icon, launch)
             }
         }
-        val order = Prefs.of(ctx).appOrder
-        return seen.values.sortedWith(compareBy({ order.indexOf(it.pkg).let { i -> if (i < 0) Int.MAX_VALUE else i } }, { it.label.lowercase() }))
+        return seen.values.toList()
     }
 
     fun appIcon(ctx: Context, pkg: String): Drawable? = runCatching { ctx.packageManager.getApplicationIcon(pkg) }.getOrNull()
@@ -128,7 +137,7 @@ object HomeItems {
         out += tvInputs(ctx)
         apps(ctx).filter { p.placement(it.pkg) == Placement.INPUTS }.forEach { out += InputItem.App(it.pkg, it.label) }
         // The count saved with each playlist: the database is never read on the main thread
-        if (p.sources.isNotEmpty()) out += InputItem.Channels(p.sources.sumOf { it.channelCount })
+        if (p.sources.isNotEmpty()) out += InputItem.Channels(p.sources.sumOf { it.channelCount }, io.github.mightyx3n.simpletv.iptv.Iptv.refreshing)
         return out
     }
 

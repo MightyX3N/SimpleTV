@@ -107,12 +107,16 @@ class Row(ctx: Context, title: String, subtitle: String? = null, value: String? 
 
     fun setValue(v: String) { valueView?.text = v }
     fun setSwitch(on: Boolean) { switchView?.on = on }
+    fun onOffStyle() { switchView?.onOffStyle = true }
 }
 
 /** The on/off switch drawn in the mockups (green when on). Not focusable itself; the row is. */
 class SwitchMark(ctx: Context, on: Boolean) : FrameLayout(ctx) {
     private val knob = View(ctx)
     var on: Boolean = on
+        set(v) { field = v; update() }
+    /** The "What to turn off" style: white knob, grey track when off (lighter while the row is focused). */
+    var onOffStyle = false
         set(v) { field = v; update() }
 
     init {
@@ -121,21 +125,29 @@ class SwitchMark(ctx: Context, on: Boolean) : FrameLayout(ctx) {
         update()
     }
 
+    override fun drawableStateChanged() { super.drawableStateChanged(); if (onOffStyle) update() }
+
     private fun update() {
+        val focused = isFocused || (parent as? View)?.isFocused == true
+        val offTrack = if (!onOffStyle) 0xFF3A3F47.toInt() else if (focused) 0xFF8F95A0.toInt() else 0xFF4A4F58.toInt()
         background = android.graphics.drawable.GradientDrawable().apply {
             cornerRadius = context.dp(11).toFloat()
-            setColor(if (on) context.col(R.color.green) else 0xFF3A3F47.toInt())
+            setColor(if (on) context.col(R.color.green) else offTrack)
         }
         knob.background = android.graphics.drawable.GradientDrawable().apply {
             shape = android.graphics.drawable.GradientDrawable.OVAL
-            setColor(context.col(R.color.bg))
+            setColor(if (onOffStyle) 0xFFFFFFFF.toInt() else context.col(R.color.bg))
         }
+        val size = if (onOffStyle) (height - context.dp(4)).coerceAtLeast(context.dp(10)) else context.dp(16)
         (knob.layoutParams as LayoutParams).apply {
+            width = size; height = size
             gravity = (if (on) Gravity.END else Gravity.START) or Gravity.CENTER_VERTICAL
-            marginStart = context.dp(3); marginEnd = context.dp(3)
+            marginStart = context.dp(if (onOffStyle) 2 else 3); marginEnd = marginStart
         }
         knob.requestLayout()
     }
+
+    override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) { super.onSizeChanged(w, h, ow, oh); if (onOffStyle) post { update() } }
 }
 
 fun Context.pill(textValue: String, onClick: (View) -> Unit): Button =
@@ -209,38 +221,73 @@ class TickBox(ctx: Context, on: Boolean) : TextView(ctx) {
 
 /**
  * Focused rows, tiles and buttons grow a little; containers clip what is drawn outside them, which cut the
- * focus effect off. Applied to a whole screen (also to views added later): plain containers stop clipping, and
- * each scrolling list gets a little room inside (padding) offset by the same amount outside (negative margin),
- * so nothing moves but the grown item fits.
+ * focus effect off. Applied to a whole screen (also to views added later): plain containers stop clipping.
+ * A scrolling list only clips along the way it scrolls (so scrolled-away items never draw over what is around it)
+ * and gets just enough room inside at its ends for its biggest item to grow: measured from the items it really
+ * holds, not a fixed number. Across the other way it doesn't clip at all, so wide rows are never cut at the sides.
  */
 object FocusRoom {
+    /** The most a focused item grows (focus_scale) plus its raised shadow. */
+    private const val GROW = 0.06f
+
     fun install(act: android.app.Activity) {
         val root = act.window.decorView
-        root.viewTreeObserver.addOnGlobalLayoutListener { apply(root, act.dp(10)) }
+        root.viewTreeObserver.addOnGlobalLayoutListener { apply(root, act) }
     }
 
-    private fun apply(v: View, room: Int) {
+    private fun vertical(v: View) = when (v) {
+        is android.widget.HorizontalScrollView -> false
+        is androidx.recyclerview.widget.RecyclerView -> v.layoutManager?.canScrollVertically() ?: true
+        else -> true
+    }
+
+    private fun apply(v: View, ctx: Context) {
         if (v !is android.view.ViewGroup) return
+        val scroller = v is android.widget.ScrollView || v is android.widget.HorizontalScrollView || v is androidx.recyclerview.widget.RecyclerView
         if (v.getTag(R.id.focus_room) == null) {
-            v.setTag(R.id.focus_room, true)
-            val scroller = v is android.widget.ScrollView || v is android.widget.HorizontalScrollView || v is androidx.recyclerview.widget.RecyclerView
-            if (scroller && v.clipChildren) {
-                // Sideways: room inside, same amount outside, so nothing moves. Top and bottom: a little room inside only,
-                // so a scrolled list never draws over what is above or below it.
-                val vRoom = room / 2
-                (v.layoutParams as? android.view.ViewGroup.MarginLayoutParams)?.let { lp ->
-                    lp.setMargins(lp.leftMargin - room, lp.topMargin, lp.rightMargin - room, lp.bottomMargin)
-                    v.layoutParams = lp
-                }
-                v.setPadding(v.paddingLeft + room, v.paddingTop + vRoom, v.paddingRight + room, v.paddingBottom + vRoom)
-                // The parent no longer clips, so the list clips its own drawing to its own area (room included):
-                // scrolled rows never spill over what is around the list
-                fun clipToSelf(view: View) { view.clipBounds = android.graphics.Rect(0, 0, view.width, view.height) }
-                clipToSelf(v)
-                v.addOnLayoutChangeListener { view, _, _, _, _, _, _, _, _ -> clipToSelf(view) }
-            } else if (!scroller) v.clipChildren = false
+            v.setTag(R.id.focus_room, intArrayOf(0))
+            if (!scroller) v.clipChildren = false
             v.clipToPadding = false
+            if (scroller) v.addOnLayoutChangeListener { view, _, _, _, _, _, _, _, _ -> fit(view as android.view.ViewGroup, ctx) }
         }
-        for (i in 0 until v.childCount) apply(v.getChildAt(i), room)
+        if (scroller) fit(v, ctx)
+        for (i in 0 until v.childCount) apply(v.getChildAt(i), ctx)
+    }
+
+    /** Room at the list's two ends = half of what its biggest item grows by, plus the shadow; clip only along the scroll. */
+    private fun fit(v: android.view.ViewGroup, ctx: Context) {
+        val vert = vertical(v)
+        var biggest = 0
+        fun walk(g: View) {
+            if (g.isFocusable && g.visibility == View.VISIBLE) biggest = maxOf(biggest, if (vert) g.height else g.width)
+            if (g is android.view.ViewGroup) for (i in 0 until g.childCount) walk(g.getChildAt(i))
+        }
+        for (i in 0 until v.childCount) walk(v.getChildAt(i))
+        val need = (biggest * GROW / 2).toInt() + ctx.dp(5)
+        val added = v.getTag(R.id.focus_room) as IntArray
+        if (need > added[0]) {
+            val d = need - added[0]; added[0] = need
+            if (vert) v.setPadding(v.paddingLeft, v.paddingTop + d, v.paddingRight, v.paddingBottom + d)
+            else v.setPadding(v.paddingLeft + d, v.paddingTop, v.paddingRight + d, v.paddingBottom)
+        }
+        val big = 100_000
+        v.clipBounds = if (vert) android.graphics.Rect(-big, 0, big, v.height) else android.graphics.Rect(0, -big, v.width, big)
     }
 }
+
+/**
+ * While an app is being moved, only the apps can take focus: everything else on the screen stops being focusable,
+ * so plain arrows can never carry the move out of the list. Returns what was switched off; [unlockFocus] puts it back.
+ */
+fun lockFocus(root: View, keep: (View) -> Boolean): List<View> {
+    // Every focusable view, containers included: a scrolling container whose items are switched off would take focus itself
+    val off = ArrayList<View>()
+    fun walk(v: View) {
+        if (v.isFocusable && !keep(v)) { v.isFocusable = false; off += v }
+        if (v is ViewGroup) for (i in 0 until v.childCount) walk(v.getChildAt(i))
+    }
+    walk(root)
+    return off
+}
+
+fun unlockFocus(views: List<View>) = views.forEach { it.isFocusable = true }

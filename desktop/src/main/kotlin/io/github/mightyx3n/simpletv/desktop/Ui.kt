@@ -111,13 +111,17 @@ fun Sidebar(steps: List<String>, current: Int, footer: @Composable ColumnScope.(
 }
 
 @Composable
-fun Page(title: String, sub: String, footer: @Composable RowScope.() -> Unit, content: @Composable ColumnScope.() -> Unit) {
+fun Page(title: String, sub: String, footer: @Composable RowScope.() -> Unit, headerEnd: @Composable RowScope.() -> Unit = {}, scrolls: Boolean = true, content: @Composable ColumnScope.() -> Unit) {
     Column(Modifier.fillMaxSize().padding(horizontal = 48.dp, vertical = 32.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            T(title, 28, weight = FontWeight.Bold)
-            T(sub, 15, C.muted)
+        Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(24.dp)) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                T(title, 28, weight = FontWeight.Bold)
+                T(sub, 15, C.muted)
+            }
+            headerEnd()
         }
-        Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(14.dp), content = content)
+        // scrolls = false: the page scrolls a part of itself (a long list with its own scrollbar)
+        Column(Modifier.weight(1f).fillMaxWidth().then(if (scrolls) Modifier.verticalScroll(rememberScrollState()) else Modifier), verticalArrangement = Arrangement.spacedBy(14.dp), content = content)
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp), content = footer)
     }
 }
@@ -235,3 +239,32 @@ fun Bar(progress: Float, color: Color = C.text) =
     }
 
 @Suppress("unused") val unusedPadding = PaddingValues(0.dp)
+
+
+/** The On/Off switch from the mockups: green when on. */
+@Composable
+fun OnOff(on: Boolean) = Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+    Box(Modifier.width(30.dp), contentAlignment = Alignment.CenterEnd) { T(if (on) "On" else "Off", 13, if (on) C.green else C.muted, FontWeight.SemiBold) }
+    Box(
+        Modifier.width(40.dp).height(22.dp).clip(RoundedCornerShape(11.dp)).background(if (on) C.green else Color(0xFF4A4F58)).padding(3.dp),
+        contentAlignment = if (on) Alignment.CenterEnd else Alignment.CenterStart,
+    ) { Box(Modifier.size(16.dp).clip(RoundedCornerShape(8.dp)).background(Color.White)) }
+}
+
+/** One app in the "What to turn off" list: name, what it does, On/Off. Click anywhere on it to switch. */
+@Composable
+fun AppSwitchRow(title: String, sub: String, on: Boolean, onToggle: () -> Unit) =
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 46.dp).clip(RoundedCornerShape(10.dp)).background(C.card).clickable(onClick = onToggle).padding(horizontal = 14.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) { T(title, 15, weight = FontWeight.Medium, maxLines = 1); T(sub, 12, C.dim, maxLines = 2) }
+        OnOff(on)
+    }
+
+/** A group heading in the list, with an optional note on the right. */
+@Composable
+fun GroupLabel(title: String, note: String) = Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+    Text(title, color = C.dim, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, fontFamily = C.sans, letterSpacing = 0.8.sp, modifier = Modifier.weight(1f))
+    if (note.isNotEmpty()) T(note, 12, C.dim, FontWeight.Medium)
+}

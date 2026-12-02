@@ -21,6 +21,8 @@ data class SetupConfig(
     val turnOff: Set<String> = emptySet(),
     /** Extra single packages ticked by hand. */
     val extraPackages: Set<String> = emptySet(),
+    /** Apps switched Off, app by app (see [Debloat.appGroups]). Null: older setups that chose categories. */
+    val offApps: List<String>? = null,
     val channels: ChannelSetup = ChannelSetup(),
     /** "package/activity" of maker settings screens to show in SimpleTV's settings. Not stored in profiles. */
     val shownMakerScreens: List<String> = emptyList(),

@@ -234,11 +234,20 @@ object Iptv {
         return s
     }
 
+    /** True while playlists are being downloaded (the home screen says "loading…" only then). */
+    @Volatile var refreshing = false
+        private set
+
+    /** Called (on a background thread) when playlists finish updating, so a screen showing the count can update. */
+    @Volatile var onPlaylistsUpdated: (() -> Unit)? = null
+
     /** Refreshes playlists and the guide in the background, then calls [done] on a background thread. */
     fun refreshInBackground(ctx: Context, done: (() -> Unit)? = null) {
         val app = ctx.applicationContext
+        refreshing = true
         thread(name = "iptv-refresh") {
-            refreshAll(app)
+            try { refreshAll(app) } finally { refreshing = false }
+            onPlaylistsUpdated?.invoke()
             runCatching { updateGuide(app) }
             done?.invoke()
         }
